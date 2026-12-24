@@ -30,7 +30,7 @@ metadata:
 - preview/full 的命中 `id` 可传为 `kb_read(chunk_id=命中.id, vault_path=所属库, expand_lines=30)`；与行区间/heading 互斥。不跨库猜 ID，也不凭旧切片行号读取已改源文件。
 - 已知章节用 `source + heading`；双链短名可作 `source`，歧义时按候选消歧。正文截断沿 `next_start_line + next_start_char`，而非 `end_line + 1`。
 - 检索分页沿 `next_offset`；分组分页将 `group_next_offsets` 原样传回 `group_offsets`，保持路由/查询/过滤/排序不变。零条但截断时扩大预算、收窄范围或用 compact，不原参循环。
-- `status="indexing"` 按 `progress/retry_after` 等待；索引/持久化异常沿 `index_state/next_action` 排查。少量失败用增量刷新，不为日常查询自动 `kb_rebuild`。
+- `status="indexing"` 按 `progress/retry_after` 等待；`status="sync_disabled"` 表示 `[index] sync_enabled=false` 只读模式且无已加载磁盘索引；索引/持久化异常沿 `index_state/next_action`（以及 `fts_error`/`embedding_endpoint_offline`）排查。少量失败用增量刷新，不为日常查询自动 `kb_rebuild`。
 
 ```json
 {"name":"kb_read","arguments":{"source":"项目/架构.md","vault_path":"技术笔记","start_line":42,"end_line":70}}

@@ -85,7 +85,9 @@ python -m mortis_rag_mcp --app-config "C:\Config\app.toml" --list-requests --vau
 python -m mortis_rag_mcp --app-config "C:\Config\app.toml" --abandon-request REQUEST_ID --vault "C:\Notes"
 ```
 - 上述查看/放弃是独立动作，勿无条件连跑；CLI `--vault` 用绝对路径，一次一个 action，`--apply` 仅配 `--migrate-ingest` 或 `--request-control`（后者不带 `--apply` 就是 dry-run）。
-- `kb_ingest(action="retry", job_id=实际ID)` 只恢复 virtual 的 failed/cancelled；failed 保有效 checkpoint，cancelled 清失去保护的段。unknown 先解决请求。
+- `kb_stats` 另暴露 `sync_enabled`（`false` 为只读缓存模式，跳过启动/监听/刷新同步，冷库返回 `sync_disabled` / `disabled (sync_enabled=false)`）、`fts_error`（FTS WAL/损坏自愈或不可用原因，不再刷 stderr）与 `embedding_endpoint_offline`（本机零成本端点离线熔断原因，待办清空后清除；不置付费暂停、不对付费端点发 POST 探活）。
+- 零成本端点（回环地址 + transport 未配凭据）建库时每 32 个文件或 30 秒自动落盘向量（离线退出前 force flush）；后台兜底对账在同步中、待办或离线时自动跳过；`cache.placement="home"` 下可跨库只读复用严格匹配 `embedding_key`/`model_hash`/`dim`/`space_fingerprint`（媒体另核 `alignment_space_id`）的兄弟缓存向量。
+- `kb_ingest(action="retry", job_id=实际ID)` 只恢复 virtual 的 failed/cancelled；failed 保有效 checkpoint，cancelled 清失去保护的段。worker 仅对显式可重试临时故障（如文件占用、网络异常、SQLite locked/busy）自动标 retryable，`SUBMISSION_UNKNOWN` 仍保持不可重试。unknown 先解决请求。
 
 ## 迁移、降级与事实恢复
 - 停服务/writer、关句柄，保完整旧副本并在副本验证；新旧 writer 不并行改同库。旧版读不到 virtual-only 事实，降级恢复旧备份，不原地降 schema。

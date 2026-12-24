@@ -88,7 +88,9 @@ python -m mortis_rag_mcp --app-config ".\config\app.toml" --abandon-request REQU
 3. **用 `kb_request_control` 处置待办**：查看未知结果 hold、被明确暂停的路由、旧版本遗留待处置记录，再显式 `retry` / `abandon` / `release` / `pause_route` / `resume_route` / `resolve_legacy` / `audit_complete` / `prune_audit`；默认 `dry_run=true`。CLI 侧仍是 `--list-requests` / `--abandon-request`。
 4. **`kb_rebuild` 付费前先预览**：文本或原生媒体任一路径为付费端点时必须传 `confirm_cost=true`，否则只返回预览（零请求、零副作用）。
 5. **诊断命令照抄即用**：裸 `python -m mortis_rag_mcp --doctor` 不再被 `--vault` 门禁拦成 exit 2；付费 embed / rerank 探活不再恒失败。
-6. **文本模态与失败隔离（issue #17）**：需要显式声明文本 input 模态时设 `input_modality_declaration`（`none` / `typed` / `hint`，默认 `none`）；同一来源连续失败会按指数退避隔离跳过，失败信息只给有界摘要。
+6. **文本模态、失败隔离与建库韧性（issue #17 / #21 / #22）**：需要显式声明文本 input 模态时设 `input_modality_declaration`（`none` / `typed` / `hint`，默认 `none`）；同一来源连续失败会按指数退避隔离跳过，失败信息只给有界摘要。本机零成本端点每 32 个文件或 30 秒自动落盘向量，端点离线时本轮快速熔断（`kb_stats` 显示 `embedding_endpoint_offline`）；同缓存目录下可跨库只读复用空间一致的向量；全文索引改为 WAL 模式并支持损坏自动重建（`fts_error` 可见）；单个 GBK 等解码失败文件不再让整库向量停用。
+7. **只读索引模式 `[index] sync_enabled = false`**：设为 `false` 仅加载已有磁盘索引供检索，跳过启动/监听/刷新同步；未建库时返回 `sync_disabled` / `disabled (sync_enabled=false)`，状态在 `kb_stats["sync_enabled"]` 中可见。
+8. **重排媒体策略（issue #18）**：`[reranker]` 新增 `modalities = ["text"]` 与 `media_policy = "proxy_text"`（可选 `proxy_text` / `vector_only` / `caption` / `placeholder`）。当前 HTTP 重排仅支持文本，若声明 `"image"` 会自动退回 `vector_only`。`.gitignore` 已忽略 `config/*.bak*`。
 
 ### 0.7 0.9.1 补丁速查
 

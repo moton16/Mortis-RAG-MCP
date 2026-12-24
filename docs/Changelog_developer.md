@@ -2137,3 +2137,40 @@ issue #12/#13 付费闸门与 issue #15 性能四条根因的修复随本补丁�
 修法只动测试：计时前**先预热一次**（不计入断言），把 50 ms 上界留给稳态调用；前台同步若真的
 发生仍会被 `_fail_sync` 直接判死，计时只是第二道护栏。本机复验 8 passed。
 同类（墙钟上界 + 冷启动）的其余用例未一并改，登记在既有的「测试隔离改造」一卡里。
+
+### [FIX-v092-issues-17-18-21-22-sync-disabled] — Vodyanitsaaa,2026-12-24,Antigravity — feat & fix: sync_enabled 只读模式、#18/#21/#22/#17(A1/A2/A4) 与文档同步
+
+> **涵盖提交**：`47563d8`、`f92991b`、`35b1160`、`df41589`、`7fa33de`、`cf51601`（位于 `f871e65` 之上，继续归属 **v0.9.2**，未升版本号）。
+
+**改动概况**
+
+- **`47563d8` `[index] sync_enabled = false` 只读模式 + `.gitignore`**：
+  - `config.py` / `server.py` / `_indexer/watch.py` / `_server/search_dispatch.py`：`sync_enabled=false` 时跳过启动预索引、`start_watching`、`request_refresh` 及 `kb_init`/`kb_init_solo`/`kb_rebuild` 的自动监听/同步，仅加载既有磁盘缓存；冷库返回 `status="sync_disabled"` / `indexing="disabled (sync_enabled=false)"`（不再误报 `indexing`），`kb_stats["sync_enabled"]` 暴露开关值。
+  - `.gitignore` 新增 `config/*.bak*`。
+- **`f92991b` FTS WAL 加固与自愈（issue #22 RC1）**：
+  - `fts.py`：`journal_mode=WAL` + `synchronous=NORMAL`、`_SCHEMA_VERSION = 2` 与带索引 `chunks_fts_sources(source, rowid_ref)`；`clear()`/重建改走 `DROP TABLE`；损坏或旧 schema 自动经 `unlink_fts_sidecars` 清理主库及 `-wal`/`-shm` 并重建；错误写入 `last_error` → `stats()["fts_error"]`（不刷 stderr）。
+  - `indexer.py` / `_indexer/snapshot.py`：启动填充计数对齐 `sum(len(v) for v in _chunks.values())`，暴露 `fts_error`。
+- **`35b1160` + `cf51601` 媒体重排策略、原子链接与 CJK 覆盖门槛（issue #18 / #21 D1）**：
+  - `config.py` / `_indexer/search.py` / `config/app.toml.example`：`[reranker]` 新增 `modalities = ["text"]` 与 `media_policy = "proxy_text"`（`proxy_text` | `vector_only` | `caption` | `placeholder`）；槽位保留合并避免 RRF 与 logit 错配；当前 HTTP 协议仅支持文本，声明 `"image"` 时退回 `vector_only` 并记 `rerank_reason="multimodal_transport_unavailable"`。
+  - `doc_store.py`：新增 `replace_source_media_chunk_links()` 在单事务内按 `(source, profile_key)` 原子替换链接。
+  - `_server/media_dispatch.py`：`_media_error` 拆分 `STALE` / `SOURCE_CHANGED` / `STORE_CONFLICT`（后者 `retryable=True`）。
+  - `_server/fanout.py`（`cf51601`）：按 owner 批量提取 proxy 文本，新增 `_TrackingReranker` 仅对实际被 reranker 覆写分数的切片乘回库级权重，防止未重排切片重复乘权。
+  - `_indexer/search.py`：Route C 长中文非精确命中（唯一 bigram 数 `M >= 3`）增加覆盖门槛 `>= ceil(M/2)`；不影响 `query_tokens`、`fts_query`、Route B/`media_native` 与 Route D。
+- **`df41589` + `7fa33de` 局部失败隔离、兄弟缓存复用、离线熔断与 #17 剩余项（A1/A2/A4）**：
+  - `_indexer/sync_engine.py`：`run_sync()` 区分完整性/撤销/虚拟文档校验失败与普通物理文件读取/解码/嵌入失败，避免单个 GBK `.md` 等普通文件失败将整代翻为 `stale` 并禁用全部向量；`_vector_route_allowed()` 对 `stale`/`failed` 仍保持严格阻断。
+  - `vector.py` / `_indexer/sync_engine.py`：`cache.placement == "home"` 下只读复用同 namespace 兄弟缓存向量，严格核对 `embedding_key`、`model_hash`、`dim`、`space_fingerprint`（`media_native` 另核 `alignment_space_id`），绝不写供体、绝不退回弱 `content_hash`。
+  - `_indexer/sync_engine.py` / `server.py`（`7fa33de`）：`is_local_free` 端点不可达时触发本轮 fail-fast 熔断（跳过 `CancelledError` future，无 `pending` 时清除陈旧离线标记，绝不置 `_embedding_paused`、绝不以 POST 探测付费端点），暴露 `kb_stats["embedding_endpoint_offline"]`。
+  - A1：`is_local_free` 每 32 个文件或 30s 经 `checkpoint_embeddings` 周期落盘并在离线退出前 force flush；A2：`watch_fallback_interval` 在同步持锁、端点离线或 `_fs_requested` 待办时跳过；A4：`VirtualIngestWorker._is_retryable_job_error` 使用显式可重试白名单（`PermissionError`/网络异常/SQLite locked|busy/特定 errno|winerror），保留显式 `exc.retryable`（付费 `SUBMISSION_UNKNOWN` 仍不可重试）。
+
+**明确未改 / 范围外**
+
+- 未接入多模态 HTTP rerank 线协议（声明 `"image"` 退回 `vector_only`）。
+- `_vector_route_allowed()` 对 `stale`/`failed` 仍保持严格阻断。
+- #17 A3（`is_local_free`/媒体跨文件合批）与 `retry_job` 付费 unknown 退出保持在范围外。
+
+**验证**
+
+- 全量（CI 环境，`df41589`）：**1463 passed, 14 skipped, 3 deselected**。
+- 定向回归（`cf51601`，13 个文件）：**188 passed**。
+- 未在本地运行 `MORTIS_REQUIRE_EXTRAS=1`（本地缺 `pymupdf`）。
+- 文档同步：本提交更新 `config/app.toml.example`、`CHANGELOG_user.md`、`QUICKSTART_user.md`、`README.md`、`README_EN.md`、`docs/PROJECT_GUIDE.md`、`docs/Quick-start_developer.md`、`docs/Changelog_developer.md` 及 `skills/mortis-rag-mcp/`（并补齐 `README_EN.md` 工具数 16 → 17 与 `kb_request_control`/`confirm_cost`）。

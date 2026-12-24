@@ -20,7 +20,10 @@ v0.9.2 makes the external paid-endpoint path **auditable, actionable, and never 
 - 🧭 **New 17th tool `kb_request_control`**: inspect unknown-result holds, explicitly paused routes, and legacy records awaiting disposition, then act on them (`retry` / `abandon` / `release` / `pause_route` / `resume_route` / `resolve_legacy` / `audit_complete` / `prune_audit`); defaults to `dry_run=true` — no network, no watcher.
 - 💰 **`kb_rebuild` previews before it bills**: when either the text or native media path points at a paid endpoint you must pass `confirm_cost=true`; otherwise you get a preview with zero requests and zero side effects.
 - 🩺 **Two copy-paste-broken diagnostics fixed**: bare `python -m mortis_rag_mcp --doctor` is no longer rejected with exit 2 by the `--vault` gate; paid embed / rerank probes no longer always fail. `kb_export`'s `overwrite` is now declared in its tool schema.
-- 🧩 **Text modality declaration & failure isolation (issue #17)**: `[embedding].input_modality_declaration` accepts `none` / `typed` / `hint` (default `none` stays OpenAI-compatible); text HTTP failures produce bounded summaries and a source with repeated failures is isolated with exponential backoff instead of being resent every round.
+- 🧩 **Text modality declaration & failure isolation (issue #17)**: `[embedding].input_modality_declaration` accepts `none` / `typed` / `hint` (default `none` stays OpenAI-compatible); text HTTP failures produce bounded summaries and repeated failures back off per source; local zero-cost builds checkpoint every 32 files / 30s, fallback scans pause while busy/pending/offline, and ingest retries only explicitly retryable transient errors.
+- 🧊 **Read-only index mode `[index] sync_enabled = false`**: loads existing disk cache only and skips startup/watch/refresh sync; cold vaults report `sync_disabled` / `disabled (sync_enabled=false)` instead of `indexing`, and `kb_stats` exposes `sync_enabled`.
+- 🖼️ **Rerank media policy & error split (issue #18)**: `[reranker]` adds `modalities = ["text"]` and `media_policy = "proxy_text"` (`proxy_text` | `vector_only` | `caption` | `placeholder`); declaring `"image"` currently falls back to `vector_only` over text-only HTTP; fanout avoids double-weighting non-reranked chunks; media links replace atomically per source and read errors split `STALE` / `SOURCE_CHANGED` / `STORE_CONFLICT`.
+- 🛡️ **Retrieval, reuse & index resilience (issues #21 / #22)**: Route C CJK bigram coverage gate filters noisy long queries; read-only sibling-cache vector reuse in `placement = "home"` checks key/model/dim/space; local zero-cost endpoints fail fast when offline (`embedding_endpoint_offline`); FTS uses WAL + indexed source table with automatic corruption/legacy recovery (`fts_error`); a single plain file read/decode/embed failure no longer flips the whole generation `stale` and disables all vectors. `.gitignore` now ignores `config/*.bak*`.
 
 ---
 
@@ -69,9 +72,9 @@ Full release notes and upgrade details can be found in [CHANGELOG_user.md](CHANG
 
 ---
 
-## 🛠️ Complete MCP Tools (16 Tools)
+## 🛠️ Complete MCP Tools (17 Tools)
 
-Mortis'RAG MCP provides 16 standardized MCP tools covering the entire lifecycle from vault registration and hybrid retrieval to multimodal media inspection and document maintenance:
+Mortis'RAG MCP provides 17 standardized MCP tools covering the entire lifecycle from vault registration and hybrid retrieval to multimodal media inspection and document maintenance:
 
 ### 1. Vault Management & Multi-Vault Routing
 | Tool | Description |
@@ -101,7 +104,8 @@ Mortis'RAG MCP provides 16 standardized MCP tools covering the entire lifecycle 
 | `kb_stats` | Inspect vault stats, file counts, chunk counts, model profiles, and acceleration status |
 | `kb_list_files` | Browse indexed files with pagination and directory prefix filtering |
 | `kb_exempt` | Manage ignore rules and per-file exemptions with instant effect |
-| `kb_rebuild` | Force a clean rebuild of keyword and vector indexes for a vault |
+| `kb_rebuild` | Force a clean rebuild of keyword and vector indexes for a vault; requires `confirm_cost=true` when text or native media points at a paid endpoint (otherwise returns a preview with zero requests) |
+| `kb_request_control` | **(New in 0.9.2)** Local ledger for external paid requests: inspect unknown-result holds, paused routes, and legacy dispositions, then act explicitly (`retry`, `abandon`, `release`, `pause_route`, `resume_route`, `resolve_legacy`, `audit_complete`, `prune_audit`); defaults to `dry_run=true` |
 | `kb_export` | Export vault metadata, weights, and configuration backup snapshots |
 | `kb_import` | Restore metadata and report decoupled index build status (`index_state`) |
 

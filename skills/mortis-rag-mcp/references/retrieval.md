@@ -10,6 +10,7 @@
 - `exact_terms` 不区分大小写、全部须匹配（AND），最多 8 项、每项 100 字符。适用于查询词被语义泛化的专名；不必把整段问题拆成硬包含词。
 - frontmatter `aliases` 支持简称召回；原生 `.md/.markdown/.txt` 都可搜。只在需要已知文件清单时用 `kb_list_files`，不是查询前必做。
 - 默认去重会合并相同正文；需要比较副本/跨库重复才用 `dedupe=false`。初筛关闭 rerank 是选择，不代表此后精排也应关闭。
+- 长中文非精确命中（唯一 bigram 数 `M>=3`）有 Route C 词法覆盖门槛（`>= ceil(M/2)`）。`[reranker]` 的 `modalities`/`media_policy` 默认 `["text"]` / `"proxy_text"`（可选 `proxy_text|vector_only|caption|placeholder`）；当前 HTTP 协议仅支持文本，声明 `"image"` 会退回 `vector_only` 并记 `rerank_reason="multimodal_transport_unavailable"`。
 
 ```json
 {"name":"kb_search","arguments":{"query":"DMA 中断说明","vault_paths":["数电","微机"],"exact_terms":["DMA"],"tags":["复习"],"preview":true,"top_k":5,"budget_bytes":6000}}
@@ -57,8 +58,8 @@
 ## 预算、后台状态与证据
 
 - 搜索 `budget_bytes` 是 UTF-8 输出预算（500–100000），不是字符数/token 数。`returned=0, truncated=true` 或 `budget_exceeded` 先改投影、范围、预算；使用 `minimum_budget_bytes` 提示，不以相同参数自旋。
-- 后台首次构建的空结果与真实未命中不同；`status="indexing"` 看 `progress/retry_after`，不要无间隔探测。已有索引可在刷新中返回，检查 `indexing_error/index_state/next_action`，不把局部结果当作全库已完备。
+- 后台首次构建的空结果与真实未命中不同；`status="indexing"` 看 `progress/retry_after`，不要无间隔探测；`status="sync_disabled"` 表示 `[index] sync_enabled=false` 只读模式且无已加载磁盘索引。已有索引可在刷新中返回，检查 `indexing_error/index_state/next_action`，不把局部结果当作全库已完备。
 - `kb_read` 是原文直读，不调用 embedding、不主动同步；已知 source 可直接读，不必先等待搜索索引 ready。
 - 源已变更使 chunk_id 失效时重新搜索；物理文本可按 source/heading 读当前正文。virtual 的旧存档只有任务明确需要时才 `allow_stale=true`，并标明存档而非当前源。
-- `kb_stats` 可查看 `failed_files/skipped_unsupported/pending_paid_requests/paid_route_blocked` 等实际状态，但不是每次查询的前置探活，也不通过紧密反复调用它修复失败。
+- `kb_stats` 可查看 `sync_enabled/fts_error/embedding_endpoint_offline/failed_files/skipped_unsupported/pending_paid_requests/paid_route_blocked` 等实际状态，但不是每次查询的前置探活，也不通过紧密反复调用它修复失败。
 - 回答引用库 + source + 行号；virtual 补 revision，原生媒体补 occurrence。区分原文、摘要/图注、推断与尚未读取的内容。

@@ -111,6 +111,9 @@ max_top_k = 200
 watch_method = "auto"
 # 原生监听期间的低频全量对账兜底秒数；<=0 关闭兜底。
 watch_fallback_interval = 30.0
+# 是否启用自动增量同步与文件监听（默认 true）。
+# 设为 false 进入只读模式：仅加载已有磁盘索引供检索，跳过启动/监听/检索触发的后台 sync。
+# sync_enabled = true
 # 混合检索：FTS5 BM25 + 向量余弦 + bigram 词法三路 RRF 融合（默认 true）。
 # 设为 false 完整还原旧「词法软信号 + 余弦」行为。需要 [cache] enabled = true。
 use_hybrid = true

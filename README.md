@@ -20,7 +20,10 @@ v0.9.2 把「外部付费端点」这条链路改成**可审计、可处置、�
 - 🧭 **新增第 17 个工具 `kb_request_control`**：查看未知结果 hold、明确暂停的路由、旧记录迁移待处置项，并显式处置（`retry` / `abandon` / `release` / `pause_route` / `resume_route` / `resolve_legacy` / `audit_complete` / `prune_audit`）；默认 `dry_run=true`，不联网、不启动监听。
 - 💰 **`kb_rebuild` 付费前先给预览**：文本或原生媒体任一路径为付费端点时必须传 `confirm_cost=true`，否则只返回预览，零请求、零副作用。
 - 🩺 **诊断命令修好两处照抄即错**：裸 `python -m mortis_rag_mcp --doctor` 不再被 `--vault` 门禁拦成 exit 2；付费 embed / rerank 探活不再恒失败。`kb_export` 的 `overwrite` 也已在其工具 schema 中声明。
-- 🧩 **文本模态声明与失败隔离（issue #17）**：`[embedding].input_modality_declaration` 支持 `none` / `typed` / `hint`（默认 `none` 保持 OpenAI 兼容）；文本 HTTP 失败给出有界摘要，同一来源连续失败按指数退避隔离，不再每轮重发。
+- 🧩 **文本模态声明与失败隔离（issue #17）**：`[embedding].input_modality_declaration` 支持 `none` / `typed` / `hint`（默认 `none` 保持 OpenAI 兼容）；文本 HTTP 失败给出有界摘要，同一来源连续失败按指数退避隔离；本机零成本建库每 32 文件 / 30 秒保存进度，后台兜底扫描在同步中 / 待办 / 离线时跳过，摄取仅对明确可重试的临时故障自动重试。
+- 🧊 **只读索引模式 `[index] sync_enabled = false`**：仅加载已有磁盘缓存供检索，跳过启动 / 监听 / 刷新同步；无缓存时返回 `sync_disabled` / `disabled (sync_enabled=false)`，`kb_stats` 暴露 `sync_enabled`。
+- 🖼️ **重排媒体策略与错误细分（issue #18）**：`[reranker]` 新增 `modalities = ["text"]` 与 `media_policy = "proxy_text"`（`proxy_text` / `vector_only` / `caption` / `placeholder`）；声明 `"image"` 时当前 HTTP 通道自动退回 `vector_only`；跨库合并避免对未重排切片重复乘权；媒体链接按来源原子替换，错误按 `STALE` / `SOURCE_CHANGED` / `STORE_CONFLICT` 细分。
+- 🛡️ **检索、复用与索引韧性（issue #21 / #22）**：长中文查询增加双字词覆盖门槛；同 `home` 缓存目录下只读复用严格匹配空间的向量；本机零成本端点离线时本轮快速熔断（`embedding_endpoint_offline`）；FTS 改为 WAL + 索引来源表并自动恢复损坏库（`fts_error` 可见）；单个解码/读取/嵌入失败文件不再让整代索引标为 `stale` 而禁用全部向量。`.gitignore` 现已忽略 `config/*.bak*`。
 
 ---
 

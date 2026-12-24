@@ -60,6 +60,12 @@ Mortis'RAG MCP 是一个**本地 Markdown 知识库 RAG 服务器**，通过 MCP
 - **未知结果是组件级占用**：判断「能否再次发送」要看 `embedding_components` 的 active 状态，
   不要用旧的 profile 级冻结口径；新增后台发送路径必须考虑是否 `reserve_embedding_batch`
   （`RequestContext.ledger_managed` 决定是否走意图级闸门）。
+- **追加项（`sync_enabled` / #18 / #21 / #22 / #17 A1-A2-A4）**：
+  `[index] sync_enabled=false` 为只读缓存模式（跳过启动/监听/刷新，返回 `sync_disabled`）；
+  `[reranker]` 新增 `modalities`/`media_policy`（HTTP 仍仅文本，声明 `"image"` 退回 `vector_only` + `multimodal_transport_unavailable`），`fanout` 用 `_TrackingReranker` 防未重排切片重复乘权，链接替换走 `replace_source_media_chunk_links()`；
+  Route C 加 CJK bigram 覆盖门槛（`M >= 3` 非精确命中需 `>= ceil(M/2)`），同 `home` namespace 兄弟缓存按 `embedding_key`/`model_hash`/`dim`/`space_fingerprint`（媒体另加 `alignment_space_id`）只读复用；
+  `fts.py` 切 `WAL + NORMAL` / `user_version=2` / `chunks_fts_sources` 并上报 `fts_error`；`run_sync()` 隔离普通物理文件失败，但 `_vector_route_allowed()` 对 `stale`/`failed` 仍严格阻断；
+  `is_local_free` 具备 32 文件 / 30s 周期 `checkpoint_embeddings` 与离线 fail-fast 熔断（绝不置 `_embedding_paused`、不探测付费端点），`watch_fallback_interval` 在忙碌/待办/离线时跳过，`VirtualIngestWorker` 使用显式 `retryable` 白名单并保持 `SUBMISSION_UNKNOWN` 不可重试。
 
 ### 1.3 0.9.1 补丁范围（2026-10-10）
 

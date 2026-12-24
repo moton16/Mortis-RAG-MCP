@@ -6,7 +6,7 @@
 
 ## 在这里，你才需要详细描述每次commit的代码逻辑、技术框架的更改，请标明提交commit人员的GitHub账户名，如果是agent执行的，请一并标出是什么agent处理的。如editor:moton16,codex.
 
-> **版本**：对应 v0.9.2（2026-10-12，补丁）。v0.9.2 变更：付费/外部请求「每次调用恰好一个物理 POST、零自动重发、不跟随 3xx」；未知结果改为按组件占用 hold 受影响的后台批次（新增续算表与 `kb_request_control` 处置出口），不再按 profile 整体暂停；`kb_rebuild` 付费路径需 `confirm_cost`；`--doctor` 门禁与付费探活两处阻断项修复；文本 input 模态显式声明与 embedding 失败隔离（issue #17）。
+> **版本**：对应 v0.9.2（2026-10-12，补丁）。v0.9.2 变更：付费/外部请求「每次调用恰好一个物理 POST、零自动重发、不跟随 3xx」；未知结果改为按组件占用 hold 受影响的后台批次（新增续算表与 `kb_request_control` 处置出口），不再按 profile 整体暂停；`kb_rebuild` 付费路径需 `confirm_cost`；`--doctor` 门禁与付费探活两处阻断项修复；文本 input 模态显式声明与 embedding 失败隔离（issue #17）；后续追加 `[index] sync_enabled=false` 只读模式、重排媒体策略与原子链接替换（#18）、CJK bigram 覆盖门槛/同 namespace 兄弟缓存复用/本机离线快速熔断（#21）、FTS WAL + 损坏自愈与单文件故障隔离（#22）及 #17 剩余 A1/A2/A4。
 >
 > **上一里程碑**：v0.9.1（2026-10-10）。零成本回环端点不受付费闸门管辖（补齐媒体 route）、`prepared` 意图落账补位与租约回收 + `kb_stats.paid_route_blocked`、检索可见性过滤与 `.vaultignore` 匹配器缓存、`kb_rebuild` 单轮全量 + FTS 单事务回填、读路径不再抢跑全量同步。
 >
@@ -57,8 +57,12 @@ checkpoint 边界、旧切块兼容与存档续页均保留在对应参考。宿
 4. **`kb_request_control`（10 个 action）**：`list` / `retry` / `abandon` / `release` / `pause_route` / `resume_route` / `resolve_legacy` / `audit_complete` / `prune_audit`，默认 `dry_run=true`；CLI 侧 `--request-control` 同源。`resolve_embedding_work` 新增 `expected_state` 关闭 release 的 TOCTOU；`prune_audit` 不再删未登记 disposition 的旧行（返回体新增 `skipped_legacy_pending`）。
 5. **付费面只读路径不落 DDL**：`_payment_schema_ready` 只读判据，`open(write=False)` 不做 `ALTER TABLE`；`_ensure_payment_schema` 仍在写路径惰性补齐。
 6. **阻断项修复**：裸 `python -m mortis_rag_mcp --doctor` 不再被 `--vault` 门禁拦成 exit 2；`doctor` 付费探活的 guard 调用形态与 reranker 指纹口径修正；`kb_export.overwrite` 补进 inputSchema。
-7. **文本模态声明与失败隔离（issue #17）**：`input_modality_declaration` 三态只在 `_embed_batch` 请求体边界序列化；文本 HTTP 失败读取有界响应体、`failed_files` 给 `HTTP <code> · <detail> · batch=<n> sha256:<16位>`；按 source 的进程内连续失败计数第 3 次起指数退避跳过（`_sync_progress.quarantined`）。
-8. **本版未改**：`.gitignore` / `docs/` 忽略与白名单口径、`doc_store` 既有表结构、其余配置键、`CHANGELOG_user.md` 的既有版本条目。
+7. **文本模态声明与失败隔离（issue #17）**：`input_modality_declaration` 三态只在 `_embed_batch` 请求体边界序列化；文本 HTTP 失败读取有界响应体、`failed_files` 给 `HTTP <code> · <detail> · batch=<n> sha256:<16位>`；按 source 的进程内连续失败计数第 3 次起指数退避跳过（`_sync_progress.quarantined`）。后续补充 A1/A2/A4：`is_local_free` 每 32 文件或 30s 经 `checkpoint_embeddings` 周期落盘并在离线退出前 force flush；`watch_fallback_interval` 在同步持锁、端点离线或 `_fs_requested` 待办时跳过；`VirtualIngestWorker._is_retryable_job_error` 使用显式可重试白名单（含 `PermissionError`、网络异常、SQLite locked/busy、相关 errno/winerror），同时保留显式 `exc.retryable`（付费 `SUBMISSION_UNKNOWN` 仍不可重试）。
+8. **只读索引模式 `[index] sync_enabled = false`**：`false` 时跳过启动预索引、`start_watching`、`request_refresh` 与 `kb_init`/`kb_init_solo`/`kb_rebuild` 的自动监听/同步，仅加载磁盘既有缓存供检索；冷库返回 `status="sync_disabled"` / `indexing="disabled (sync_enabled=false)"`（不再误报 `indexing`），`kb_stats["sync_enabled"]` 暴露当前值。
+9. **重排媒体策略与原子链接（issue #18）**：`[reranker]` 新增 `modalities = ["text"]` 与 `media_policy = "proxy_text"`（`proxy_text` | `vector_only` | `caption` | `placeholder`）；采用槽位保留合并避免 RRF 分数与 rerank logit 混排；当前 HTTP 协议仅支持文本，声明 `"image"` 时退回 `vector_only` 并写入 `rerank_reason="multimodal_transport_unavailable"`。`DocumentStore.replace_source_media_chunk_links()` 在单事务内按 `(source, profile_key)` 原子替换链接；`_media_error` 拆分 `STALE` / `SOURCE_CHANGED` / `STORE_CONFLICT`（后者 `retryable=True`）；`fanout` 按 owner 批量提取 proxy 文本并通过 `_TrackingReranker` 仅对实际被 reranker 覆写分数的切片乘回权重，防止未重排切片重复乘权。
+10. **检索、跨库复用与本机离线熔断（issue #21）**：Route C 对长中文非精确命中（CJK run 唯一 bigram 数 `M >= 3`）增加覆盖门槛 `>= ceil(M/2)`，不改变 `query_tokens`、`fts_query`、Route B/`media_native` 与 Route D。`cache.placement == "home"` 下新增同 namespace 兄弟缓存只读向量复用，严格核对 `embedding_key`、`model_hash`、`dim`、`space_fingerprint`（`media_native` 另核 `alignment_space_id`），不写供体、不退回弱 `content_hash`。`is_local_free` 端点不可达时触发本轮 fail-fast 熔断（跳过 `CancelledError` future，无 `pending` 时清除陈旧标记，绝不置 `_embedding_paused`、不对付费端点发 POST 探活），状态暴露在 `kb_stats["embedding_endpoint_offline"]`。
+11. **FTS WAL 加固与单文件故障隔离（issue #22）**：`fts.py` 切至 `journal_mode=WAL` + `synchronous=NORMAL`、`user_version=2` 与带索引的 `chunks_fts_sources(source, rowid_ref)`，`clear()`/重建走 `DROP TABLE`，启动填充计数对齐 `sum(len(v) for v in _chunks.values())`，遇损坏或旧 schema 自动 `unlink_fts_sidecars` 清理 `-wal`/`-shm` 并重建，错误写入 `fts_error`（不往 stderr 刷屏）。`run_sync()` 区分完整性/撤销/虚拟文档校验失败与普通物理文件读取/解码/嵌入失败：单个 GBK `.md` 等普通文件失败不再把整代翻为 `stale` 并禁用全部向量；`_vector_route_allowed()` 对 `stale`/`failed` 仍保持严格阻断。
+12. **安全与未改边界**：`.gitignore` 新增忽略 `config/*.bak*`。**本版未改**：多模态 HTTP rerank 线协议未接入、`_vector_route_allowed()` 对 `stale`/`failed` 仍严格阻断、#17 A3（`is_local_free`/媒体跨文件合批）与 `retry_job` 付费 unknown 出口不在范围内；`doc_store` 既有表结构与 `CHANGELOG_user.md` 既有版本条目保持不动。
 
 ## 0.9.1 增量：付费闸门与热路径（2026-10-10）
 
@@ -477,8 +481,8 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
 * 每库一个 sqlite 文件，虚表 `chunks_fts(source UNINDEXED, chunk_id UNINDEXED, content, tokenize='trigram')`。
 * **trigram 分词器**：中文子串匹配可用，但 <3 字符查询必然 0 行（调用方跳过该路，由 bigram 词法路兜底）。
 * `upsert_source`：按 source 先删后插（幂等）；`search`：`bm25()` 升序（越小越相关），可选 `source LIKE 'prefix%' ESCAPE '\\'` 下推（`%`/`_`/`\` 转义）。
-* 内部 RLock（watcher sync 与 search 并发）；`journal_mode=MEMORY + synchronous=OFF`（派生索引，可重建）。
-* `available` 属性：连接可开且虚表存在；任何失败 → indexer 把 `_fts` 置 None，混合检索自动降级。
+* 内部 RLock（watcher sync 与 search 并发）；v0.9.2（#22）起切至 `journal_mode=WAL + synchronous=NORMAL`、`user_version=2` 与带索引 `chunks_fts_sources(source, rowid_ref)`，避免 UNINDEXED `source` 列全表扫与意外中断损坏；`clear()`/重建改走 `DROP TABLE`，启动填充计数对齐 `sum(len(v) for v in _chunks.values())`。
+* 遇损坏或旧 `user_version` 自动经 `unlink_fts_sidecars` 清理主库与 `-wal`/`-shm` 后重建；失败原因记录在 `last_error` 并上报 `kb_stats["fts_error"]`（不刷 stderr）。`available` 属性：连接可开且虚表存在；任何失败 → indexer 把 `_fts` 置 None，混合检索自动降级。
 
 ### 4.7 `fsnotify.py`（约 557 行）—— Windows 原生目录监听
 
@@ -658,7 +662,7 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
 
 ### `[reranker]`
 
-`enabled`=false、`endpoint`/`model`/`api_key`、`timeout`=30、`max_retries`=1（交互路径，刻意保守）、`retry_backoff`=1.0。
+`enabled`=false、`endpoint`/`model`/`api_key`、`timeout`=30、`max_retries`=1（交互路径，刻意保守）、`retry_backoff`=1.0、`modalities`=`["text"]`（非空子集：`text`/`image`/`audio`；当前 HTTP 协议仅接受文本，含 `"image"` 时退回 `vector_only` 并记 `rerank_reason="multimodal_transport_unavailable"`）、`media_policy`=`"proxy_text"`（`proxy_text` | `vector_only` | `caption` | `placeholder`）。
 
 ### `[index]`
 
@@ -672,7 +676,8 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
 |`max_top_k`|200|top_k/limit 的全局夹取上限，[1,5000]|
 |`debounce_seconds`|0.5|文件变更防抖，[0,60]|
 |`watch_method`|auto|auto / native / poll|
-|`watch_fallback_interval`|30.0|原生监听期间全量对账周期秒，<=0 关闭兜底|
+|`watch_fallback_interval`|30.0|原生监听期间全量对账周期秒，<=0 关闭兜底（同步中/待办/离线时跳过）|
+|`sync_enabled`|true|false 进入只读模式：仅加载已有磁盘索引缓存，跳过启动/监听/刷新同步，冷库返回 `sync_disabled`|
 |`inject_image_captions`|false|图片 alt/图注注入。**开启 = chunk.content 变 → id 变 = 全库重嵌**|
 |`read_max_chars`|20000|kb_read 单次读取字符上限，[100, 1000000]|
 |`exclude_patterns` / `exclude_tags` / `exclude_frontmatter_keys`|见 4.1|排除规则（可逗号分隔字符串或数组）|
@@ -1011,7 +1016,7 @@ python -m pytest -q -o addopts= -m real_carrier
 |0.8.1|2026-10-07|读优先后台刷新、自动摄取闭环（auto_watch + 20MiB 门禁）、compact 极简投影与整条 chunk 预算、物理行号越界诊断与源码级 heading 章节读取|
 |0.9.0|2026-10-09|文本模板与 estimated_tokens/legacy_chars 双模式、virtual 文档库（`doc_store`）成为默认解析事实落点、`kb_read_media` 与跨模态检索、请求意图记录与 `retry`/`index_state`；**音频转录与 ffmpeg 转码链路物理移除（Breaking）**|
 |0.9.1|2026-10-10|（补丁）零成本回环端点不受付费闸门管辖（补齐媒体 route）、`prepared` 意图落账补位与租约回收 + `kb_stats.paid_route_blocked`、可见性过滤与 `.vaultignore` 匹配器缓存、`kb_rebuild` 单轮全量 + FTS 单事务回填、读路径不再抢跑全量同步|
-|0.9.2|2026-10-12|（补丁）付费/外部请求一次调用恰好一个物理 POST 且不跟随 3xx、未知结果按组件占用 hold（续算表 + `kb_request_control` 处置出口，不再冻结整个 profile）、付费面只读路径不落 DDL、`--doctor` 门禁与付费探活修复、文本 input 模态显式声明与 embedding 失败隔离（issue #17）|
+|0.9.2|2026-10-12|（补丁）付费/外部请求一次调用恰好一个物理 POST 且不跟随 3xx、未知结果按组件占用 hold（续算表 + `kb_request_control` 处置出口，不再冻结整个 profile）、付费面只读路径不落 DDL、`--doctor` 门禁与付费探活修复、`sync_enabled` 只读模式、#17 模态声明/失败隔离/A1-A2-A4、#18 重排媒体策略/原子链接/错误细分、#21 CJK 覆盖门槛/兄弟缓存只读复用/离线熔断、#22 FTS WAL 自愈与单文件故障隔离|
 
 ### 14.3 关键不变量（改代码前请自查）
 
