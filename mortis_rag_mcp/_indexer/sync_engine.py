@@ -11,10 +11,13 @@ from __future__ import annotations
 
 from array import array
 from concurrent.futures import ThreadPoolExecutor, as_completed
+import errno
 import hashlib
 import json
+import threading
 import time
 from typing import Any, Iterable, Mapping, Sequence, TYPE_CHECKING
+import urllib.error
 
 from ..providers import EmbeddingProvider, ProviderError
 from ..embedding_capabilities import embed_with_profile
@@ -29,6 +32,8 @@ if TYPE_CHECKING:
 _FAILED_FILE_TEXT_LIMIT = 1024
 _FAILED_RESPONSE_DETAIL_LIMIT = 200
 QUARANTINE_STREAK = 3
+_EMBED_CHECKPOINT_FILES = 32
+_EMBED_CHECKPOINT_SECONDS = 30.0
 
 
 def _embedding_failure_summary(exc: BaseException) -> str:
@@ -306,12 +311,254 @@ def _stamp_embedding_keys(owner: MarkdownIndexer) -> None:
                 _document_input(owner, chunk.content), space, template, media_hashes)
 
 
+def _is_endpoint_unreachable(exc: BaseException) -> bool:
+    """Detect unreachable/refused/timed-out endpoint errors by walking cause chain."""
+    seen: set[int] = set()
+    cur: BaseException | None = exc
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        if isinstance(
+            cur,
+            (ConnectionRefusedError, ConnectionResetError, TimeoutError, urllib.error.URLError),
+        ):
+            return True
+        if isinstance(cur, OSError):
+            if getattr(cur, "errno", None) in (
+                errno.ECONNREFUSED,
+                errno.ECONNRESET,
+                errno.EHOSTUNREACH,
+                errno.ENETUNREACH,
+                errno.ETIMEDOUT,
+            ):
+                return True
+            msg = str(cur).lower()
+            if any(
+                tok in msg
+                for tok in (
+                    "connection refused",
+                    "econnrefused",
+                    "connection reset",
+                    "actively refused",
+                    "winerror 10061",
+                    "winerror 10054",
+                    "timed out",
+                    "host is unreachable",
+                    "network is unreachable",
+                    "urlopen error",
+                )
+            ):
+                return True
+        cur = cur.__cause__ if cur.__cause__ is not None else cur.__context__
+    return False
+
+
+def _flush_periodic_checkpoint(
+    owner: MarkdownIndexer,
+    buffered_bindings: list[dict[str, Any]],
+    files_since_checkpoint: int,
+    last_checkpoint_at: float,
+    *,
+    force: bool = False,
+) -> tuple[int, float]:
+    """Flush buffered newly embedded vectors via PR #19's checkpoint_embeddings().
+
+    Never calls checkpoint_embeddings when there are no buffered chunks with vectors.
+    Returns updated ``(files_since_checkpoint, last_checkpoint_at)``.
+    """
+    if not buffered_bindings:
+        return files_since_checkpoint, last_checkpoint_at
+    now = time.monotonic()
+    due = force or files_since_checkpoint >= _EMBED_CHECKPOINT_FILES or (
+        now - last_checkpoint_at >= _EMBED_CHECKPOINT_SECONDS
+    )
+    if not due:
+        return files_since_checkpoint, last_checkpoint_at
+    checkpoint_fn = getattr(owner, "checkpoint_embeddings", None)
+    if not callable(checkpoint_fn):
+        buffered_bindings.clear()
+        return 0, now
+    if not any(owner._chunk_has_vector(b["chunk"]) for b in buffered_bindings if b.get("chunk") is not None):
+        return files_since_checkpoint, last_checkpoint_at
+    try:
+        checkpoint_fn(list(buffered_bindings))
+    except Exception:
+        pass
+    buffered_bindings.clear()
+    return 0, time.monotonic()
+
+
+def _reuse_vectors_from_sibling_caches(
+    owner: MarkdownIndexer,
+    missing: list[Chunk],
+    *,
+    profile: Any,
+    is_media: bool = False,
+) -> int:
+    """Read-only vector reuse from sibling vault caches in the same home namespace.
+
+    Only runs when ``cache.placement == "home"``. Requires a non-empty
+    ``embedding_key`` (never falls back to weak 16-char ``content_hash`` alone),
+    skips ``embedding_disabled``, and strictly verifies ``model_hash``, ``dim``,
+    ``space_fingerprint`` (plus ``alignment_space_id`` for ``media_native``).
+    Never writes to any sibling cache; corrupt or unreadable donors are skipped.
+    """
+    if not missing or profile is None:
+        return 0
+    chunks_cache_path = getattr(owner, "_chunks_cache_path", None)
+    if chunks_cache_path is None:
+        return 0
+    cache_cfg = getattr(getattr(owner, "config", None), "cache", None)
+    if getattr(cache_cfg, "placement", "") != "home":
+        return 0
+    expected_fp = str(getattr(profile, "fingerprint", "") or "")
+    expected_dim = int(getattr(profile, "effective_dim", 0) or 0)
+    expected_alignment = str(getattr(profile, "alignment_space_id", "") or "")
+    if not expected_fp or expected_dim <= 0:
+        return 0
+    if is_media and not expected_alignment:
+        return 0
+
+    eligible: list[Chunk] = []
+    needed: set[str] = set()
+    for chunk in missing:
+        if chunk.metadata.get("embedding_disabled"):
+            continue
+        ekey = chunk.metadata.get("embedding_key")
+        if isinstance(ekey, str) and ekey:
+            eligible.append(chunk)
+            needed.add(ekey)
+    if not needed:
+        return 0
+
+    base_dir = chunks_cache_path.parent.parent
+    chunks_dir = base_dir / "chunks"
+    vectors_dir = base_dir / "vectors"
+    if not chunks_dir.is_dir() or not vectors_dir.is_dir():
+        return 0
+
+    from ..vector import read_vectors_from_store
+    from .cache_codec import _CacheCodec, _VectorsCodec
+
+    own_key = owner._cache_key()
+    emb_cfg = owner.config.embedding
+    model_hash = hashlib.sha256(str(emb_cfg.model).encode("utf-8")).hexdigest()[:8]
+    dim_candidates = [expected_dim]
+    cfg_dim = int(getattr(emb_cfg, "dimension", 0) or 0)
+    if cfg_dim > 0 and cfg_dim != expected_dim:
+        dim_candidates.append(cfg_dim)
+    owner_meta = owner._vectors_meta()
+    reusable: dict[str, Any] = {}
+
+    for donor_chunks_path in sorted(chunks_dir.glob("vault_*.chunks.bin")):
+        if not needed:
+            break
+        name = donor_chunks_path.name
+        if not (name.startswith("vault_") and name.endswith(".chunks.bin")):
+            continue
+        donor_key = name[len("vault_") : -len(".chunks.bin")]
+        if not donor_key or donor_key == own_key:
+            continue
+        sqlite_cands = []
+        bin_cands = []
+        for dim_val in dim_candidates:
+            stem = f"vault_{donor_key}.{model_hash}.{dim_val}"
+            for p in (
+                vectors_dir / f"{stem}.{expected_fp}.vec.sqlite",
+                vectors_dir / f"{stem}.vec.sqlite",
+            ):
+                if p.is_file():
+                    sqlite_cands.append(p)
+            for p in (
+                vectors_dir / f"{stem}.{expected_fp}.vec.bin",
+                vectors_dir / f"{stem}.vec.bin",
+            ):
+                if p.is_file():
+                    bin_cands.append(p)
+        if not sqlite_cands and not bin_cands:
+            continue
+        try:
+            loaded = _CacheCodec.load(donor_chunks_path)
+            if not loaded:
+                continue
+            _meta, donor_files = loaded
+            donor_by_key: dict[str, str] = {}
+            for _sig, dchunks in donor_files.values():
+                for dc in dchunks:
+                    if dc.metadata.get("embedding_disabled"):
+                        continue
+                    if is_media:
+                        if dc.metadata.get("kind") != "media_native":
+                            continue
+                        if dc.metadata.get("profile_key") != expected_fp:
+                            continue
+                        if dc.metadata.get("alignment_space_id") != expected_alignment:
+                            continue
+                    else:
+                        if dc.metadata.get("kind") == "media_native":
+                            continue
+                    ekey = dc.metadata.get("embedding_key")
+                    if isinstance(ekey, str) and ekey in needed and ekey not in donor_by_key:
+                        donor_by_key[ekey] = dc.id
+            if not donor_by_key:
+                continue
+
+            unresolved = dict(donor_by_key)
+            for cand in sqlite_cands:
+                if not unresolved:
+                    break
+                vec_map = read_vectors_from_store(
+                    cand, expected_fp, expected_dim, unresolved.values()
+                )
+                for ekey, cid in list(unresolved.items()):
+                    vec = vec_map.get(cid)
+                    if vec is not None and len(vec) == expected_dim:
+                        reusable[ekey] = vec
+                        needed.discard(ekey)
+                        unresolved.pop(ekey, None)
+
+            if unresolved and bin_cands:
+                expected_donor_meta = dict(owner_meta)
+                expected_donor_meta["key"] = donor_key
+                for cand in bin_cands:
+                    if not unresolved:
+                        break
+                    loaded_vecs = _VectorsCodec.load(cand)
+                    if not loaded_vecs:
+                        continue
+                    vec_meta, vec_map = loaded_vecs
+                    if vec_meta != expected_donor_meta:
+                        continue
+                    for ekey, cid in list(unresolved.items()):
+                        vec = vec_map.get(cid)
+                        if vec is not None and len(vec) == expected_dim:
+                            reusable[ekey] = vec
+                            needed.discard(ekey)
+                            unresolved.pop(ekey, None)
+        except Exception:
+            continue
+
+    if not reusable:
+        return 0
+    reused = 0
+    for chunk in eligible:
+        ekey = chunk.metadata.get("embedding_key")
+        vec = reusable.get(ekey)
+        if vec is None:
+            continue
+        chunk.embedding = _to_emb(vec)
+        reused += 1
+    return reused
+
+
 def reuse_vectors_by_content_hash(owner: MarkdownIndexer) -> int:
     """把已有向量按输入身份（embedding_key，退回 content_hash）复用到缺向量的 chunk。
 
     典型场景：库里有一份整目录的备份（教材/ 与 教材_Raw_Backup/），两处
     正文逐字相同，但 chunk.id 因为 source 不同而不一样——与其把同一段文本
     送进 embedding API 两次，不如直接复用已经算出来的向量。返回复用条数。
+
+    本库未命中且处于 ``cache.placement == "home"`` 时，再对同 namespace 兄弟
+    缓存执行只读 ``embedding_key`` 复用（绝不退回弱 ``content_hash``）。
 
     只读使用向量，所以多个 chunk 可以安全共享同一个 array 对象。
     """
@@ -329,32 +576,39 @@ def reuse_vectors_by_content_hash(owner: MarkdownIndexer) -> int:
                 donors.setdefault(digest, chunk)
             else:
                 missing.append(chunk)
-    if not missing or not donors:
-        return 0
-
-    needed = {_reuse_key(chunk) for chunk in missing}
-    reusable: dict[str, Any] = {}
-    if owner._vectors_on_disk:
-        # 磁盘后端：chunk.embedding 在 flush 后是 None，得从 vec0 表读回来。
-        by_id = {chunk.id: digest for digest, chunk in donors.items() if digest in needed}
-        for chunk_id, vector in owner._vector_backend.get_vectors(by_id).items():
-            digest = by_id.get(chunk_id)
-            if digest is not None:
-                reusable[digest] = vector
-    else:
-        for digest, chunk in donors.items():
-            if digest in needed and chunk.embedding is not None and len(chunk.embedding):
-                reusable[digest] = chunk.embedding
-    if not reusable:
+    if not missing:
         return 0
 
     reused = 0
-    for chunk in missing:
-        vector = reusable.get(_reuse_key(chunk))
-        if vector is None:
-            continue
-        chunk.embedding = vector
-        reused += 1
+    if donors:
+        needed = {_reuse_key(chunk) for chunk in missing}
+        reusable: dict[str, Any] = {}
+        if owner._vectors_on_disk:
+            # 磁盘后端：chunk.embedding 在 flush 后是 None，得从 vec0 表读回来。
+            by_id = {chunk.id: digest for digest, chunk in donors.items() if digest in needed}
+            for chunk_id, vector in owner._vector_backend.get_vectors(by_id).items():
+                digest = by_id.get(chunk_id)
+                if digest is not None:
+                    reusable[digest] = vector
+        else:
+            for digest, chunk in donors.items():
+                if digest in needed and chunk.embedding is not None and len(chunk.embedding):
+                    reusable[digest] = chunk.embedding
+        for chunk in missing:
+            vector = reusable.get(_reuse_key(chunk))
+            if vector is None:
+                continue
+            chunk.embedding = vector
+            reused += 1
+
+    still_missing = [chunk for chunk in missing if not owner._chunk_has_vector(chunk)]
+    if still_missing:
+        reused += _reuse_vectors_from_sibling_caches(
+            owner,
+            still_missing,
+            profile=getattr(owner, "_embedding_profile", None),
+            is_media=False,
+        )
     return reused
 
 
@@ -873,47 +1127,137 @@ def embed_missing(owner: MarkdownIndexer) -> bool:
                 owner._sync_progress["chunks_done"] += len(chunks)
         return owner._embedding_changed_state(pending_chunks, failed_before, reused)
 
+    is_local_free = getattr(owner.embedding_provider, "is_local_free", False) is True
     max_workers = owner.config.cache.embedding_max_workers
     tasks = list(pending.items())
     document_provider = _document_provider(owner)
+    offline_event = threading.Event()
+    offline_reason: str | None = None
+    any_succeeded = False
+    buffered_bindings: list[dict[str, Any]] = []
+    files_since_checkpoint = 0
+    last_checkpoint_at = time.monotonic()
+
+    def _buffer_file_bindings(chunks: list[Chunk]) -> None:
+        for chunk in chunks:
+            if chunk.metadata.get("embedding_disabled"):
+                continue
+            if owner._chunk_has_vector(chunk):
+                buffered_bindings.append({
+                    "embedding_key": _reuse_key(chunk),
+                    "chunk_id": chunk.id,
+                    "chunk": chunk,
+                })
+
     if max_workers <= 1 or len(tasks) <= 1:
         for source, chunks in tasks:
+            if is_local_free and offline_event.is_set():
+                owner._sync_progress["files_done"] += 1
+                owner._sync_progress["chunks_done"] += len(chunks)
+                continue
             try:
                 owner._embed_one_file(source, chunks, document_provider)
             except Exception as exc:
                 _record_embedding_failure(owner, source)
-                owner.failed_files[source] = _embedding_failure_summary(exc)
+                summary = _embedding_failure_summary(exc)
+                owner.failed_files[source] = summary
+                if is_local_free and _is_endpoint_unreachable(exc):
+                    offline_reason = summary[:200]
+                    offline_event.set()
             else:
+                any_succeeded = True
                 _clear_embedding_failure(owner, source)
                 owner.failed_files.pop(source, None)
+                if is_local_free:
+                    owner._embedding_endpoint_offline = None
+                _buffer_file_bindings(chunks)
+                files_since_checkpoint += 1
+                files_since_checkpoint, last_checkpoint_at = _flush_periodic_checkpoint(
+                    owner, buffered_bindings, files_since_checkpoint, last_checkpoint_at
+                )
             finally:
                 owner._sync_progress["files_done"] += 1
                 owner._sync_progress["chunks_done"] += len(chunks)
+        if is_local_free and offline_event.is_set():
+            _flush_periodic_checkpoint(
+                owner, buffered_bindings, files_since_checkpoint, last_checkpoint_at, force=True
+            )
+            owner._embedding_endpoint_offline = offline_reason or "endpoint unreachable"
+            owner._sync_progress["phase"] = "embedding_endpoint_offline"
+            owner._sync_progress["endpoint_offline"] = owner._embedding_endpoint_offline
+        elif any_succeeded:
+            owner._embedding_endpoint_offline = None
         return owner._embedding_changed_state(pending_chunks, failed_before, reused)
 
     failures: dict[str, str] = {}
+    skipped: set[str] = set()
+    reason_lock = threading.Lock()
+
+    def _run_one(source: str, chunks: list[Chunk]) -> bool:
+        if is_local_free and offline_event.is_set():
+            return False
+        try:
+            owner._embed_one_file(source, chunks, document_provider)
+        except Exception as exc:
+            if is_local_free and _is_endpoint_unreachable(exc):
+                nonlocal offline_reason
+                summary = _embedding_failure_summary(exc)
+                with reason_lock:
+                    if offline_reason is None:
+                        offline_reason = summary[:200]
+                offline_event.set()
+            raise
+        return True
+
     with ThreadPoolExecutor(max_workers=max_workers, thread_name_prefix="vault-emb") as pool:
         future_map = {
-            pool.submit(owner._embed_one_file, source, chunks, document_provider): source
+            pool.submit(_run_one, source, chunks): source
             for source, chunks in tasks
         }
         for future in as_completed(future_map):
             source = future_map[future]
             chunks = pending.get(source, [])
             try:
-                future.result()
+                ran = future.result()
             except Exception as exc:
                 failures[source] = _embedding_failure_summary(exc)
+                if is_local_free and offline_event.is_set():
+                    for pending_future in future_map:
+                        if not pending_future.done():
+                            pending_future.cancel()
+            else:
+                if not ran:
+                    skipped.add(source)
+                else:
+                    any_succeeded = True
+                    if is_local_free:
+                        owner._embedding_endpoint_offline = None
+                    _buffer_file_bindings(chunks)
+                    files_since_checkpoint += 1
+                    files_since_checkpoint, last_checkpoint_at = _flush_periodic_checkpoint(
+                        owner, buffered_bindings, files_since_checkpoint, last_checkpoint_at
+                    )
             finally:
                 owner._sync_progress["files_done"] += 1
                 owner._sync_progress["chunks_done"] += len(chunks)
     for source in pending:
+        if source in skipped:
+            continue
         if source in failures:
             _record_embedding_failure(owner, source)
             owner.failed_files[source] = failures[source]
         else:
             _clear_embedding_failure(owner, source)
             owner.failed_files.pop(source, None)
+    if is_local_free and offline_event.is_set():
+        _flush_periodic_checkpoint(
+            owner, buffered_bindings, files_since_checkpoint, last_checkpoint_at, force=True
+        )
+        owner._embedding_endpoint_offline = offline_reason or "endpoint unreachable"
+        owner._sync_progress["phase"] = "embedding_endpoint_offline"
+        owner._sync_progress["endpoint_offline"] = owner._embedding_endpoint_offline
+    elif any_succeeded:
+        owner._embedding_endpoint_offline = None
     return owner._embedding_changed_state(pending_chunks, failed_before, reused)
 
 
@@ -964,9 +1308,6 @@ def media_proxy_for_revision(owner: MarkdownIndexer, store: Any, source: str, re
     fingerprint = owner._chunker_fingerprint()
     generation = owner._derived_profile_key()
     writable = owner.document_store(write=True)
-    # 切代撤销：先按 source+profile 清掉该源**所有历史 revision** 的派生召回，再写当前代。
-    # 这样「revision 更新后旧代 links 不复活」，而其它 profile 的作用域完全不受影响。
-    writable.delete_media_chunk_links(source=source, profile_key=profile_key)
     occurrences = list(writable.iter_media(source, revision_id=revision_id))
     proxy = build_media_proxy_chunks(
         markdown, occurrences, source=source, revision_id=revision_id,
@@ -976,8 +1317,8 @@ def media_proxy_for_revision(owner: MarkdownIndexer, store: Any, source: str, re
         [*text_chunks, *proxy], occurrences, revision_id=revision_id,
         profile_key=profile_key, chunker_fingerprint=fingerprint,
         derived_generation_id=generation, markdown=markdown)
-    writable.replace_media_chunk_links(
-        revision_id=revision_id, profile_key=profile_key,
+    writable.replace_source_media_chunk_links(
+        source=source, revision_id=revision_id, profile_key=profile_key,
         derived_generation_id=generation, chunker_fingerprint=fingerprint, links=links)
     return proxy, occurrences
 
@@ -1093,6 +1434,21 @@ def media_native_for_revision(owner: MarkdownIndexer, store: Any, source: str, r
             pending.append(item)
     if not pending or reuse_only:
         return chunks
+    # 同 namespace 兄弟缓存只读复用（media_native 严格匹配 profile_key 与 alignment_space_id）。
+    pending_chunks_for_reuse = [candidates[item.request_id] for item in pending]
+    if _reuse_vectors_from_sibling_caches(
+        owner, pending_chunks_for_reuse, profile=provider.profile, is_media=True
+    ):
+        still_pending: list[Any] = []
+        for item in pending:
+            chunk = candidates[item.request_id]
+            if chunk.embedding is not None and len(chunk.embedding):
+                chunks.append(chunk)
+            else:
+                still_pending.append(item)
+        pending = still_pending
+        if not pending:
+            return chunks
     # issue #15 / P1-c：零成本（loopback 无凭据）媒体 route 连意图库都不该碰。此前
     # `owner._paid_control_store()` 与「媒体未决意图」探查排在 `is_local_free` 之前，
     # 结果每轮都被后置的短路丢弃——纯浪费，且破坏了「零成本端点完全不触意图库」
@@ -1334,6 +1690,7 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
             _media_probe["fresh"] = True
         return _media_probe["value"]
 
+    doc_verification_failed: set[str] = set()
     for document in documents:
         source = document.source
         if document.visibility != "active" or not document.active_revision:
@@ -1471,11 +1828,13 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
                 writable.mark_deleted(source)
             else:
                 writable.invalidate_source(source)
+                doc_verification_failed.add(source)
             revoked = revoke_source(owner, source, reason="source_missing") or revoked
             if not scan.complete:
                 owner.failed_files[source] = str(exc)
         except Exception as exc:
             owner.document_store(write=True).invalidate_source(source)
+            doc_verification_failed.add(source)
             revoked = revoke_source(owner, source, reason="source_unverified") or revoked
             owner.failed_files[source] = str(exc)
 
@@ -1597,8 +1956,15 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
             generation = store.get_derived_generation(owner._derived_profile_key())
             media_failed = any(error.startswith(("media_proxy:", "media_native:"))
                                for error in owner.failed_files.values())
+            doc_by_source = {doc.source: doc for doc in latest_documents}
+            integrity_failed = bool(doc_verification_failed) or any(
+                "vector revocation failed:" in err
+                or "media link revocation failed:" in err
+                or (source in doc_by_source and doc_by_source[source].visibility == "unverified")
+                for source, err in owner.failed_files.items()
+            )
             status = ("failed" if media_failed else
-                      "ready" if scan.complete and not owner.failed_files
+                      "ready" if scan.complete and not integrity_failed
                       and store.change_seq() == captured_seq else "stale")
             last_error = (json.dumps({"files": owner.failed_files}, sort_keys=True, ensure_ascii=False)
                           if owner.failed_files else "")

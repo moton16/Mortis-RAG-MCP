@@ -2091,6 +2091,12 @@ class VaultMcpServer:
             stats["indexing_progress"] = r_status["indexing_progress"]
         if r_status.get("refresh_error"):
             stats["indexing_error"] = r_status["refresh_error"]
+        fts_error = stats.get("fts_error") or getattr(indexer, "_fts_error", None)
+        if fts_error:
+            stats["fts_error"] = str(fts_error)
+        endpoint_offline = getattr(indexer, "_embedding_endpoint_offline", None)
+        if endpoint_offline:
+            stats["embedding_endpoint_offline"] = str(endpoint_offline)
 
         vault_key = str(indexer.vault_path.resolve())
         ingest_cfg = self.config.ingest

@@ -519,6 +519,24 @@ def _run_sync_quietly(owner: MarkdownIndexer) -> None:
         owner._indexing = False
 
 
+def _should_skip_fallback_sync(owner: MarkdownIndexer) -> bool:
+    """Skip periodic fallback full sync while busy or local endpoint is offline.
+
+    Real fs events (via ``_fs_scheduler_loop``) and explicit sync calls are NOT
+    gated here, so genuine edits and manual retries still probe immediately.
+    """
+    sync_lock = getattr(owner, "_sync_lock", None)
+    locked = getattr(sync_lock, "locked", None)
+    if callable(locked) and locked():
+        return True
+    if getattr(owner, "_embedding_endpoint_offline", None):
+        return True
+    with owner._fs_debounce_lock:
+        if getattr(owner, "_fs_requested", False):
+            return True
+    return False
+
+
 def _native_watch_loop(owner: MarkdownIndexer, interval: float, debounce: float) -> None:
     """原生监听生效期间的兜底循环，职责有二：
 
@@ -543,6 +561,8 @@ def _native_watch_loop(owner: MarkdownIndexer, interval: float, debounce: float)
             break
         if fallback_interval > 0:
             owner.request_ingest_scan()
+            if _should_skip_fallback_sync(owner):
+                continue
             owner._run_sync_quietly()
     if owner._watch_stop.is_set():
         return
