@@ -367,3 +367,124 @@ def test_fanout_is_cold_sync_disabled_message(tmp_path: Path, monkeypatch: pytes
         assert res["indexing_vaults"][key]["indexing_in_progress"] is False
     finally:
         server.shutdown()
+
+
+def test_fanout_does_not_double_weight_beyond_cap_or_on_rerank_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    reg_file = tmp_path / "vaults_weight.toml"
+    monkeypatch.setenv("MORTIS_RAG_REGISTRY", str(reg_file))
+    monkeypatch.setenv("VAULT_MCP_REGISTRY", str(reg_file))
+
+    v = tmp_path / "weighted_vault"
+    v.mkdir()
+    (v / "note.md").write_text("# W\nalpha\n", encoding="utf-8")
+
+    server = VaultMcpServer()
+    server.config.cache.dir = str(tmp_path / "cache")
+    server.config.cache.enabled = True
+    server.registry.add(str(v), name="W", weight=2.0)
+
+    idx = server._indexer_for({"vault_path": str(v)})
+    idx.sync()
+
+    c0 = _make_text("c0", "first alpha", score=0.5)
+    c1 = _make_text("c1", "second alpha", score=0.3)
+    c2 = _make_text("c2", "third alpha beyond cap", score=0.1)
+    monkeypatch.setattr(idx, "search", lambda *a, **kw: [c0, c1, c2])
+
+    # Case (a): rerank succeeds with cap=2; c2 is beyond cap and MUST stay 0.1 * 2.0 = 0.2 (not 0.4)
+    idx.config = replace(idx.config, reranker=RerankerConfig(enabled=True), rerank_cap=2)
+    idx.reranker_provider = RecordingReranker(scores=[0.8, 0.9], order=[1, 0])
+    try:
+        res_cap = fanout_search(server, "alpha", 10, True)
+        scores_cap = {c["id"]: c["score"] for c in res_cap["chunks"]}
+        assert scores_cap["c1"] == pytest.approx(0.9 * 2.0)
+        assert scores_cap["c0"] == pytest.approx(0.8 * 2.0)
+        assert scores_cap["c2"] == pytest.approx(0.1 * 2.0)
+
+        # Case (b): reranker returns None -> NO chunk double-weighted
+        class NoneReranker:
+            def rerank_or_none(self, q, docs):
+                return None
+
+        idx.reranker_provider = NoneReranker()
+        res_none = fanout_search(server, "alpha", 10, True)
+        scores_none = {c["id"]: c["score"] for c in res_none["chunks"]}
+        assert scores_none["c0"] == pytest.approx(0.5 * 2.0)
+        assert scores_none["c1"] == pytest.approx(0.3 * 2.0)
+        assert scores_none["c2"] == pytest.approx(0.1 * 2.0)
+
+        # Case (c): reranker raises -> NO chunk double-weighted
+        class BoomReranker:
+            def rerank_or_none(self, q, docs):
+                raise RuntimeError("boom")
+
+        idx.reranker_provider = BoomReranker()
+        res_boom = fanout_search(server, "alpha", 10, True)
+        scores_boom = {c["id"]: c["score"] for c in res_boom["chunks"]}
+        assert scores_boom["c0"] == pytest.approx(0.5 * 2.0)
+        assert scores_boom["c1"] == pytest.approx(0.3 * 2.0)
+        assert scores_boom["c2"] == pytest.approx(0.1 * 2.0)
+    finally:
+        server.shutdown()
+
+
+def test_fanout_groups_resolve_rerank_inputs_once_per_owning_indexer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    from mortis_rag_mcp._server import fanout as fanout_mod
+
+    reg_file = tmp_path / "vaults_group.toml"
+    monkeypatch.setenv("MORTIS_RAG_REGISTRY", str(reg_file))
+    monkeypatch.setenv("VAULT_MCP_REGISTRY", str(reg_file))
+
+    v1 = tmp_path / "gv1"
+    v2 = tmp_path / "gv2"
+    v1.mkdir()
+    v2.mkdir()
+    (v1 / "a.md").write_text("# A\nalpha\n", encoding="utf-8")
+    (v2 / "b.md").write_text("# B\nalpha\n", encoding="utf-8")
+
+    server = VaultMcpServer()
+    server.config.cache.dir = str(tmp_path / "cache")
+    server.config.cache.enabled = True
+    server.registry.add(str(v1), name="GV1")
+    server.registry.add(str(v2), name="GV2")
+
+    idx1 = server._indexer_for({"vault_path": str(v1)})
+    idx2 = server._indexer_for({"vault_path": str(v2)})
+    idx1.sync()
+    idx2.sync()
+
+    n1a = _make_native("n1a", source="doc.pdf", rev="rev-1", occ="occ-1", score=0.5)
+    n1b = _make_native("n1b", source="doc.pdf", rev="rev-1", occ="occ-2", score=0.4)
+    p1a = _make_proxy("p1a", "[图表: V1-A]\nMedia: doc.pdf / rev-1 / occ-1", source="doc.pdf", occ="occ-1")
+    p1b = _make_proxy("p1b", "[图表: V1-B]\nMedia: doc.pdf / rev-1 / occ-2", source="doc.pdf", occ="occ-2")
+    n2a = _make_native("n2a", source="doc.pdf", rev="rev-1", occ="occ-1", score=0.3)
+    p2a = _make_proxy("p2a", "[图表: V2-A]\nMedia: doc.pdf / rev-1 / occ-1", source="doc.pdf")
+
+    idx1._chunks["doc.pdf"] = [n1a, n1b, p1a, p1b]
+    idx2._chunks["doc.pdf"] = [n2a, p2a]
+    monkeypatch.setattr(idx1, "search", lambda *a, **kw: [n1a, n1b])
+    monkeypatch.setattr(idx2, "search", lambda *a, **kw: [n2a])
+
+    reranker = RecordingReranker()
+    idx1.config = replace(idx1.config, reranker=RerankerConfig(enabled=True, media_policy="proxy_text"), rerank_cap=10)
+    idx1.reranker_provider = reranker
+
+    resolve_calls: list[int] = []
+    orig_resolve = fanout_mod.resolve_rerank_inputs
+
+    def counting_resolve(candidates, chunks_by_source, cfg):
+        resolve_calls.append(len(candidates))
+        return orig_resolve(candidates, chunks_by_source, cfg)
+
+    monkeypatch.setattr(fanout_mod, "resolve_rerank_inputs", counting_resolve)
+
+    try:
+        fanout_search(server, "alpha", 10, True)
+        assert sorted(resolve_calls) == [1, 2]
+        assert reranker.calls[0][1] == ["[图表: V1-A]", "[图表: V1-B]", "[图表: V2-A]"]
+    finally:
+        server.shutdown()

@@ -441,50 +441,96 @@ def fanout_search(
             # merged：否则去重被这条路径整体撤销。
             cap = provider_indexer.config.rerank_cap
             pool = [chunk for _, chunk in pairs]
-            doc_texts: list[str | None] = []
+            head = pairs[:cap]
+            doc_texts: list[str | None] = [chunk.content for _, chunk in head]
             skip_indices: set[int] = set()
             annotations: dict[int, dict[str, Any]] = {}
-            for idx, (entry, chunk) in enumerate(pairs[:cap]):
+            groups: dict[int, tuple[Any, list[int]]] = {}
+            for idx, (entry, _chunk) in enumerate(head):
                 owner_idx = indexer_by_path.get(entry.path, provider_indexer)
+                group = groups.get(id(owner_idx))
+                if group is None:
+                    groups[id(owner_idx)] = (owner_idx, [idx])
+                else:
+                    group[1].append(idx)
+            for owner_idx, indices in groups.values():
+                group_chunks = [head[idx][1] for idx in indices]
                 texts, skips, anns = resolve_rerank_inputs(
-                    [chunk], owner_idx._chunks, provider_indexer.config.reranker
+                    group_chunks, owner_idx._chunks, provider_indexer.config.reranker
                 )
-                doc_texts.append(texts[0])
-                if 0 in skips:
-                    skip_indices.add(idx)
-                if 0 in anns:
-                    annotations[idx] = anns[0]
+                for local_i, orig_idx in enumerate(indices):
+                    doc_texts[orig_idx] = texts[local_i]
+                    if local_i in skips:
+                        skip_indices.add(orig_idx)
+                    if local_i in anns:
+                        annotations[orig_idx] = anns[local_i]
+
+            rerank_indices = [
+                idx for idx in range(len(head))
+                if idx not in skip_indices and doc_texts[idx] is not None
+            ]
+
+            class _TrackingReranker:
+                def __init__(self, inner: Any) -> None:
+                    self._inner = inner
+                    self.scored_positions: set[int] = set()
+                    self.called_succeeded = False
+
+                def rerank_or_none(self, q: str, documents: list[str]) -> list[dict[str, Any]] | None:
+                    if hasattr(self._inner, "rerank_or_none"):
+                        res = self._inner.rerank_or_none(q, documents)
+                    else:
+                        res = self._inner.rerank(q, documents)
+                    if res is None:
+                        return None
+                    items = list(res)
+                    if items:
+                        self.called_succeeded = True
+                        for item in items:
+                            if isinstance(item, dict) and "index" in item and "relevance_score" in item:
+                                try:
+                                    self.scored_positions.add(int(item["index"]))
+                                except (TypeError, ValueError):
+                                    pass
+                    return items
+
+            tracker = _TrackingReranker(provider)
             reranked = rerank_chunks(
                 query,
                 pool,
-                provider,
+                tracker,
                 cap=cap,
                 doc_texts=doc_texts,
                 skip_indices=skip_indices,
                 annotations=annotations,
             )
-            origin_map: dict[str, list[VaultEntry]] = {}
-            for entry, chunk in pairs:
-                origin_map.setdefault(chunk.id, []).append(entry)
+            scored_orig_indices = (
+                {
+                    rerank_indices[pos]
+                    for pos in tracker.scored_positions
+                    if 0 <= pos < len(rerank_indices)
+                }
+                if tracker.called_succeeded
+                else set()
+            )
+            origin_map: dict[str, list[tuple[VaultEntry, bool]]] = {}
+            for orig_idx, (entry, chunk) in enumerate(pairs):
+                origin_map.setdefault(chunk.id, []).append(
+                    (entry, orig_idx in scored_orig_indices)
+                )
             new_pairs = []
             for chunk in reranked:
-                assigned_entries = origin_map.get(chunk.id)
-                if assigned_entries:
-                    new_pairs.append((assigned_entries.pop(0), chunk))
+                assigned = origin_map.get(chunk.id)
+                if assigned:
+                    entry, was_scored = assigned.pop(0)
+                    # 仅对本次真正被 reranker 覆写分数的切片乘回库级权重；
+                    # 失败回退、超出 cap、跳过(vector_only)及无 relevance_score 的切片
+                    # 保留进 rerank 前已加权的分数，避免重复乘权。
+                    final_chunk = replace(chunk, score=chunk.score * entry.weight) if was_scored else chunk
+                    new_pairs.append((entry, final_chunk))
                 elif pairs:
                     new_pairs.append((pairs[0][0], chunk))
             pairs = new_pairs
-            # rerank 覆盖了已重排切片的 chunk.score，把库级权重乘回去；
-            # 被跳过（vector_only）的切片保留了已加权的原分数，不重复乘权。
-            pairs = [
-                (
-                    entry,
-                    chunk
-                    if chunk.metadata.get("rerank_applied") is False
-                    else replace(chunk, score=chunk.score * entry.weight),
-                )
-                for entry, chunk in pairs
-            ]
 
     if filters is not None:
         start, end = filters.page_slice(top_k)
