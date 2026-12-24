@@ -119,3 +119,58 @@ def test_local_free_endpoint_clears_offline_on_recovery(tmp_path, monkeypatch):
         assert not idx.failed_files
     finally:
         idx.close_document_store()
+
+
+def test_threaded_cancelled_futures_skip_without_failed_files_or_quarantine(tmp_path, monkeypatch):
+    """Cancelled unstarted futures on offline_event must not pollute failed_files or quarantine."""
+    import threading
+
+    release = threading.Event()
+
+    def refused_urlopen(request, timeout=None):
+        release.wait(timeout=1.0)
+        raise ConnectionRefusedError("connection refused")
+
+    monkeypatch.setattr("mortis_rag_mcp.providers.urlopen", refused_urlopen)
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    for i in range(12):
+        (vault / f"n_{i:02d}.md").write_text(f"# N {i}\n\nunique body {i}\n", encoding="utf-8")
+
+    # Release shortly after first call enters so unstarted futures are cancelled by the main loop.
+    timer = threading.Timer(0.05, release.set)
+    timer.start()
+    idx = MarkdownIndexer(vault, _local_free_config(tmp_path, max_workers=2))
+    try:
+        idx.sync()
+        timer.cancel()
+        assert getattr(idx, "_embedding_endpoint_offline", None)
+        assert idx._embedding_paused is False
+        assert not any("CancelledError" in str(v) for v in idx.failed_files.values()), idx.failed_files
+        assert 1 <= len(idx.failed_files) <= 2, f"only attempted files should fail, got {idx.failed_files}"
+        # Only attempted files should have a quarantine entry.
+        assert set(idx._embed_failure_quarantine) == set(idx.failed_files)
+    finally:
+        timer.cancel()
+        release.set()
+        idx.close_document_store()
+
+
+def test_empty_pending_clears_stale_offline_flag(tmp_path):
+    """When pending is empty (backlog cleared), a stale _embedding_endpoint_offline is cleared."""
+    vault = tmp_path / "vault"
+    vault.mkdir()
+    (vault / "a.md").write_text("# A\n\nhello\n", encoding="utf-8")
+
+    cfg = AppConfig(
+        embedding=EmbeddingConfig(mode="static", dimension=8),
+        cache=CacheConfig(dir=str(tmp_path / "cache"), enabled=True),
+    )
+    idx = MarkdownIndexer(vault, cfg)
+    try:
+        idx.sync()
+        idx._embedding_endpoint_offline = "stale offline error"
+        idx._embed_missing()
+        assert idx._embedding_endpoint_offline is None
+    finally:
+        idx.close_document_store()

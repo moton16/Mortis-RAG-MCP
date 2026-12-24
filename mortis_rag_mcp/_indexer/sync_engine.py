@@ -10,7 +10,7 @@ Eng 协议边界（不可破坏）：
 from __future__ import annotations
 
 from array import array
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import CancelledError, ThreadPoolExecutor, as_completed
 import errno
 import hashlib
 import json
@@ -1069,6 +1069,8 @@ def embed_missing(owner: MarkdownIndexer) -> bool:
         else:
             _clear_embedding_failure(owner, source)
     if not pending:
+        # No missing vectors remain (e.g. backlog cleared or satisfied by reuse).
+        owner._embedding_endpoint_offline = None
         # 复用到已有向量的 chunk 也需要落盘，否则下轮重新花钱重算。
         return reused > 0 or owner.failed_files != failed_before
 
@@ -1219,6 +1221,8 @@ def embed_missing(owner: MarkdownIndexer) -> bool:
             chunks = pending.get(source, [])
             try:
                 ran = future.result()
+            except CancelledError:
+                skipped.add(source)
             except Exception as exc:
                 failures[source] = _embedding_failure_summary(exc)
                 if is_local_free and offline_event.is_set():
