@@ -8,6 +8,7 @@
 # Personal / machine-specific config — NEVER distribute.
 # app.toml may contain personal vault paths and env-var references.
 config/app.toml
+config/*.bak*
 .vault_mcp/
 .mortis_rag_mcp/
 .mortis_rag_mcp_cache/

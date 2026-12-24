@@ -53,6 +53,8 @@ def start_watching(
     debounce_seconds: float | None = None,
     skip_initial_sync: bool = False,
 ) -> None:
+    if not getattr(owner.config, "sync_enabled", True):
+        return
     if getattr(owner, "_stopping", False):
         if owner._watch_thread is not None:
             # 上一次 stop 还没真正收干净，先把残留线程收掉再启新的。
@@ -113,6 +115,8 @@ def request_refresh(owner: MarkdownIndexer, *, immediate: bool = False,
     `start_scheduler=False` 只登记标志、不拉起调度线程：导入等已持有 mutation
     锁的调用方在**释放锁之后**用它登记下一轮，避免为"登记"而启动后台 sync。
     """
+    if not getattr(owner.config, "sync_enabled", True):
+        return False
     if owner._watch_stop.is_set() or getattr(owner, "_stopping", False):
         return False
     if not Path(owner.vault_path).is_dir():
@@ -362,6 +366,8 @@ def _ingest_scan_loop(owner: MarkdownIndexer) -> None:
 
 
 def _start_fs_scheduler(owner: MarkdownIndexer) -> None:
+    if not getattr(owner.config, "sync_enabled", True):
+        return
     if owner._watch_stop.is_set() or getattr(owner, "_stopping", False):
         return
     if owner._fs_scheduler_thread is not None and owner._fs_scheduler_thread.is_alive():
@@ -371,6 +377,8 @@ def _start_fs_scheduler(owner: MarkdownIndexer) -> None:
         owner._fs_scheduler_start_lock = threading.Lock()
         start_lock = owner._fs_scheduler_start_lock
     with start_lock:
+        if not getattr(owner.config, "sync_enabled", True):
+            return
         if owner._watch_stop.is_set() or getattr(owner, "_stopping", False):
             return
         if owner._fs_scheduler_thread is not None and owner._fs_scheduler_thread.is_alive():

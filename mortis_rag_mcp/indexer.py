@@ -952,6 +952,8 @@ class MarkdownIndexer:
            禁止前台主线程阻塞承担几十秒的 embedding 计算，后台启动异步构建并立即返回 False；
         3. 正常增量状态下，在持有锁时快速执行增量对账并返回 True。
         """
+        if not getattr(self.config, "sync_enabled", True):
+            return False
         if self.last_sync is None and self.config.embedding.mode == "external":
             if not self._sync_lock.locked():
                 threading.Thread(target=self._run_sync_quietly, daemon=True, name="vault-init").start()

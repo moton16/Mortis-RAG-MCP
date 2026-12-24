@@ -440,7 +440,8 @@ class VaultMcpServer:
         self._started = False
         self._migrate_legacy()
         # 所有已注册库在后台线程串行预索引，MCP 握手（initialize）永不阻塞。
-        self._start_background_index()
+        if self.config.sync_enabled:
+            self._start_background_index()
         # 原生监听持有目录句柄；serve_stdio 有 finally 清理，但嵌入式用法
         # （测试、脚本）没有——注册 atexit 保证句柄在进程退出前释放。
         atexit.register(self.shutdown)
@@ -685,7 +686,7 @@ class VaultMcpServer:
                 # `_kb_rebuild` 用——它要在 `rebuild()` **之后**才拉起监听，
                 # 否则监听线程的首轮全量与前台 rebuild 会串行跑两次全量。
                 # 「先发布再启动」的顺序契约在两条路径下都保持（这里已经发布）。
-                if autostart:
+                if autostart and self.config.sync_enabled:
                     indexer.start_watching()
         return indexer
 
@@ -733,14 +734,15 @@ class VaultMcpServer:
         except OSError:
             entry = self.registry.add(resolved, name_arg, description=desc, persist=False)
         indexer = self._indexer_for({"vault_path": entry.path})
-        threading.Thread(target=indexer.sync, daemon=True, name="vault-init").start()
+        if self.config.sync_enabled:
+            threading.Thread(target=indexer.sync, daemon=True, name="vault-init").start()
         md_files, doc_files, unsupported = _count_vault_docs(entry.path, self.config.ingest.output_dirname)
         res = {
             "registered": True,
             "path": entry.path,
             "name": entry.name,
             "description": entry.description,
-            "indexing": "started in background",
+            "indexing": "started in background" if self.config.sync_enabled else "disabled (sync_enabled=false)",
             "md_files": md_files,
             "ingestible_docs": doc_files,
         }
@@ -812,14 +814,15 @@ class VaultMcpServer:
             except OSError:
                 entry = self.registry.add(resolved, name_arg, solo=True, persist=False)
             indexer = self._indexer_for({"vault_path": entry.path})
-            threading.Thread(target=indexer.sync, daemon=True, name="vault-init").start()
+            if self.config.sync_enabled:
+                threading.Thread(target=indexer.sync, daemon=True, name="vault-init").start()
             md_files, doc_files, unsupported = _count_vault_docs(entry.path, self.config.ingest.output_dirname)
             res = {
                 "solo": True,
                 "registered": True,
                 "path": entry.path,
                 "name": entry.name,
-                "indexing": "started in background",
+                "indexing": "started in background" if self.config.sync_enabled else "disabled (sync_enabled=false)",
                 "md_files": md_files,
                 "ingestible_docs": doc_files,
             }
@@ -1292,7 +1295,8 @@ class VaultMcpServer:
         try:
             indexer.rebuild()
         finally:
-            indexer.start_watching(skip_initial_sync=True)
+            if self.config.sync_enabled:
+                indexer.start_watching(skip_initial_sync=True)
         return indexer.stats()
 
     def _kb_request_control(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -1542,6 +1546,10 @@ class VaultMcpServer:
                 and len(indexer._chunks) == 0
             )
             if is_cold:
+                if not self.config.sync_enabled:
+                    raise ValueError(
+                        f"自动同步已禁用 (sync_enabled=false) 且无已加载磁盘索引，无法定位 chunk_id {chunk_id[:12]}…"
+                    )
                 raise ValueError(
                     f"知识库正在后台进行首次初始化构建，无法定位 chunk_id {chunk_id[:12]}…，请稍后重试"
                 )
@@ -1867,6 +1875,10 @@ class VaultMcpServer:
                         and len(indexer._chunks) == 0
                     )
                     if is_cold:
+                        if not self.config.sync_enabled:
+                            raise ValueError(
+                                f"自动同步已禁用 (sync_enabled=false) 且无已加载磁盘索引，无法解析短文件名 '{orig_query}'"
+                            )
                         raise ValueError(
                             f"知识库正在后台进行首次初始化构建，无法解析短文件名 '{orig_query}'，请稍后重试或使用完整路径"
                         )
@@ -1984,6 +1996,7 @@ class VaultMcpServer:
         # E04-b：与检索/导入同一口径的 additive 索引状态（ready 不激活隔离事实）。
         index_state = indexer.index_state()
         stats["index_state"] = index_state["index_state"]
+        stats["sync_enabled"] = bool(self.config.sync_enabled)
         stats["isolated_facts"] = index_state["isolated_facts"]
         if index_state["next_action"]:
             stats["next_action"] = index_state["next_action"]

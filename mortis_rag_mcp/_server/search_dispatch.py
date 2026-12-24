@@ -104,13 +104,20 @@ def _search_single_vault(
         and len(indexer._chunks) == 0
     )
     if is_cold:
-        res_cold = {
-            "status": "indexing",
-            "message": "知识库正在后台进行首次初始化构建与嵌入计算，请稍候...",
-            "progress": r_status["indexing_progress"],
-            "retry_after": 3,
-            "chunks": [],
-        }
+        if not getattr(indexer.config, "sync_enabled", True):
+            res_cold = {
+                "status": "sync_disabled",
+                "message": "自动同步已禁用 (sync_enabled=false)，且当前知识库尚无已加载的磁盘索引缓存。",
+                "chunks": [],
+            }
+        else:
+            res_cold = {
+                "status": "indexing",
+                "message": "知识库正在后台进行首次初始化构建与嵌入计算，请稍候...",
+                "progress": r_status["indexing_progress"],
+                "retry_after": 3,
+                "chunks": [],
+            }
         if compact:
             res_cold["vault"] = v_path
             res_cold["vault_name"] = v_name

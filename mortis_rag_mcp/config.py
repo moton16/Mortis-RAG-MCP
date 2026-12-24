@@ -564,6 +564,9 @@ class AppConfig:
     # 原生监听生效期间的低频兜底：每隔这么多秒做一次全量 sha256 对账，覆盖
     # 原生事件可能丢失的极端情况。<=0 关闭兜底同步（只保留事件驱动）。
     watch_fallback_interval: float = 30.0
+    # 是否启用自动增量同步与文件监听：false 时仅加载已有磁盘索引供检索，
+    # 不在启动、监听或检索路径中触发后台 sync()。
+    sync_enabled: bool = True
     exclude_patterns: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_PATTERNS))
     exclude_tags: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_TAGS))
     exclude_frontmatter_keys: list[str] = field(default_factory=lambda: list(DEFAULT_EXCLUDE_FRONTMATTER_KEYS))
@@ -621,6 +624,8 @@ class AppConfig:
             raise ValueError("watch_method must be 'auto', 'native' or 'poll'")
         if self.watch_fallback_interval < 0:
             raise ValueError("watch_fallback_interval must be >= 0")
+        if not isinstance(self.sync_enabled, bool):
+            raise ValueError("sync_enabled must be a boolean")
         if not isinstance(self.request_control, RequestControlConfig):
             raise ValueError("request_control must be a RequestControlConfig")
         out_dir = (self.ingest.output_dirname or "").strip("/\\ ")
@@ -1062,6 +1067,7 @@ def load_config(path: str | os.PathLike[str] | None = None) -> AppConfig:
         debounce_seconds=_numeric(index, data, "debounce_seconds", float, 0.5, 0.0, 60.0),
         watch_method=str(index.get("watch_method", data.get("watch_method", "auto"))).strip().lower(),
         watch_fallback_interval=_numeric(index, data, "watch_fallback_interval", float, 30.0, 0.0, 3600.0),
+        sync_enabled=_boolean(index, "sync_enabled", True) if "sync_enabled" in index else _boolean(data, "sync_enabled", True),
         exclude_patterns=exclude_patterns,
         exclude_tags=exclude_tags,
         exclude_frontmatter_keys=exclude_fm,
