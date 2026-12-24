@@ -16,7 +16,7 @@ from typing import Any, TYPE_CHECKING
 
 from ..registry import VaultEntry, normalize_vault_key
 from .._indexer.models import Chunk, SearchFilter, dedupe_by_content_hash
-from .._indexer.search import rerank_chunks
+from .._indexer.search import rerank_chunks, resolve_rerank_inputs
 from ..embedding_capabilities import embed_with_profile
 
 if TYPE_CHECKING:
@@ -331,6 +331,7 @@ def fanout_search(
     query = query.strip()
     query_by_space: dict[str, Any] = {}
     participating = []
+    indexer_by_path: dict[str, Any] = {}
 
     for entry in entries:
         try:
@@ -346,13 +347,22 @@ def fanout_search(
             if state["index_state"] != "ready":
                 vault_index_state[entry.path] = state
             if is_cold:
-                errors[entry.path] = "indexing in progress"
-                indexing_vaults[entry.path] = {
-                    "indexing_in_progress": True,
-                    "indexing_progress": r_status["indexing_progress"],
-                    "index_state": state["index_state"],
-                    "next_action": state["next_action"],
-                }
+                if not getattr(indexer.config, "sync_enabled", True):
+                    errors[entry.path] = "sync_disabled: automatic sync is disabled and no disk index cache is loaded"
+                    indexing_vaults[entry.path] = {
+                        "indexing_in_progress": False,
+                        "status": "sync_disabled",
+                        "index_state": state["index_state"],
+                        "next_action": state["next_action"],
+                    }
+                else:
+                    errors[entry.path] = "indexing in progress"
+                    indexing_vaults[entry.path] = {
+                        "indexing_in_progress": True,
+                        "indexing_progress": r_status["indexing_progress"],
+                        "index_state": state["index_state"],
+                        "next_action": state["next_action"],
+                    }
                 continue
             if r_status["indexing_in_progress"] or r_status.get("refresh_error"):
                 v_info: dict[str, Any] = {
@@ -399,6 +409,7 @@ def fanout_search(
                 skip_semantic=skip_semantic,
             )
             participating.append(indexer)
+            indexer_by_path[entry.path] = indexer
             for chunk in chunks:
                 merged.append((entry, chunk))
             searched.append(entry.path)
@@ -417,17 +428,41 @@ def fanout_search(
     # 跨库再去重一次：同一份内容可能躺在两个库里（比如一个库是另一个的备份）。
     if dedupe:
         pairs = dedupe_by_content_hash(pairs, chunk_of=lambda pair: pair[1])
-    if use_rerank and merged:
+    if use_rerank and pairs:
         provider = None
-        for indexer in participating:
-            if indexer.reranker_provider is not None:
-                provider = indexer.reranker_provider
+        provider_indexer = None
+        for candidate_indexer in participating:
+            if candidate_indexer.reranker_provider is not None:
+                provider = candidate_indexer.reranker_provider
+                provider_indexer = candidate_indexer
                 break
-        if provider is not None:
+        if provider is not None and provider_indexer is not None:
             # rerank 的候选池必须来自去重+加权后的 pairs，而不是未去重的
             # merged：否则去重被这条路径整体撤销。
+            cap = provider_indexer.config.rerank_cap
             pool = [chunk for _, chunk in pairs]
-            reranked = rerank_chunks(query, pool, provider, cap=indexer.config.rerank_cap)
+            doc_texts: list[str | None] = []
+            skip_indices: set[int] = set()
+            annotations: dict[int, dict[str, Any]] = {}
+            for idx, (entry, chunk) in enumerate(pairs[:cap]):
+                owner_idx = indexer_by_path.get(entry.path, provider_indexer)
+                texts, skips, anns = resolve_rerank_inputs(
+                    [chunk], owner_idx._chunks, provider_indexer.config.reranker
+                )
+                doc_texts.append(texts[0])
+                if 0 in skips:
+                    skip_indices.add(idx)
+                if 0 in anns:
+                    annotations[idx] = anns[0]
+            reranked = rerank_chunks(
+                query,
+                pool,
+                provider,
+                cap=cap,
+                doc_texts=doc_texts,
+                skip_indices=skip_indices,
+                annotations=annotations,
+            )
             origin_map: dict[str, list[VaultEntry]] = {}
             for entry, chunk in pairs:
                 origin_map.setdefault(chunk.id, []).append(entry)
@@ -439,9 +474,15 @@ def fanout_search(
                 elif pairs:
                     new_pairs.append((pairs[0][0], chunk))
             pairs = new_pairs
-            # rerank 覆盖了 chunk.score，把库级权重乘回去。
+            # rerank 覆盖了已重排切片的 chunk.score，把库级权重乘回去；
+            # 被跳过（vector_only）的切片保留了已加权的原分数，不重复乘权。
             pairs = [
-                (entry, replace(chunk, score=chunk.score * entry.weight))
+                (
+                    entry,
+                    chunk
+                    if chunk.metadata.get("rerank_applied") is False
+                    else replace(chunk, score=chunk.score * entry.weight),
+                )
                 for entry, chunk in pairs
             ]
 

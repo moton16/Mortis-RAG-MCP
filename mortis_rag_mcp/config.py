@@ -191,6 +191,10 @@ class MediaConfig:
             raise ValueError("media.preview_enabled must be a boolean")
 
 
+_RERANKER_MODALITIES = frozenset({"text", "image", "audio"})
+_RERANKER_MEDIA_POLICIES = frozenset({"proxy_text", "vector_only", "caption", "placeholder"})
+
+
 @dataclass(slots=True)
 class RerankerConfig:
     enabled: bool = False
@@ -204,6 +208,35 @@ class RerankerConfig:
     # rerank_chunks 吞成"搜索卡死"。默认 1 次重试是交互路径的合理折中。
     max_retries: int = 1
     retry_backoff: float = 1.0
+    modalities: tuple[str, ...] = ("text",)
+    media_policy: str = "proxy_text"
+
+    def __post_init__(self) -> None:
+        if isinstance(self.modalities, str) or not isinstance(self.modalities, (tuple, list)):
+            raise ValueError(
+                f"reranker.modalities must be a non-empty tuple of strings, got {self.modalities!r}"
+            )
+        normalized = tuple(
+            item.strip().lower() if isinstance(item, str) else item
+            for item in self.modalities
+        )
+        if not normalized or any(
+            not isinstance(item, str) or item not in _RERANKER_MODALITIES for item in normalized
+        ):
+            raise ValueError(
+                f"reranker.modalities must be a non-empty subset of {sorted(_RERANKER_MODALITIES)}, "
+                f"got {self.modalities!r}"
+            )
+        self.modalities = normalized
+        if not isinstance(self.media_policy, str):
+            raise ValueError(f"reranker.media_policy must be a string, got {self.media_policy!r}")
+        policy = self.media_policy.strip().lower()
+        if policy not in _RERANKER_MEDIA_POLICIES:
+            raise ValueError(
+                f"reranker.media_policy must be one of {sorted(_RERANKER_MEDIA_POLICIES)}, "
+                f"got {self.media_policy!r}"
+            )
+        self.media_policy = policy
 
 
 @dataclass(slots=True)
@@ -945,6 +978,15 @@ def load_config(path: str | os.PathLike[str] | None = None) -> AppConfig:
         media_api_key_env=media_api_key_env,
         media_api_key=resolve_media_auth(explicit_media_api_key, explicit_api_key, media_api_key_env),
     )
+    if "modalities" in reranker:
+        raw_modalities = reranker["modalities"]
+        if isinstance(raw_modalities, str) or not isinstance(raw_modalities, (list, tuple)):
+            raise ValueError(
+                f"config key 'modalities' must be a non-empty array of strings, got {raw_modalities!r}"
+            )
+        rer_modalities: tuple[str, ...] = tuple(raw_modalities)
+    else:
+        rer_modalities = ("text",)
     rer = RerankerConfig(
         enabled=bool(reranker.get("enabled", False)),
         endpoint=str(_env(reranker.get("endpoint", ""))),
@@ -953,6 +995,8 @@ def load_config(path: str | os.PathLike[str] | None = None) -> AppConfig:
         timeout=_numeric(reranker, data, "timeout", float, 30.0, 0.0, 300.0),
         max_retries=_numeric(reranker, data, "max_retries", int, 1, 0, 10),
         retry_backoff=_numeric(reranker, data, "retry_backoff", float, 1.0, 0.0, 60.0),
+        modalities=rer_modalities,
+        media_policy=_string(reranker, "media_policy", "proxy_text").strip().lower(),
     )
     cch = CacheConfig(
         dir=str(_env(cache.get("dir", "")) or resolve_default_cache_dir()),

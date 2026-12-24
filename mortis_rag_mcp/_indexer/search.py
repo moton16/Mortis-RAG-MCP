@@ -11,9 +11,11 @@ from __future__ import annotations
 from ..embedding_capabilities import embed_with_profile
 
 from array import array
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import replace
+import math
 import re
-from typing import Any, Iterable, TYPE_CHECKING
+from typing import Any, TYPE_CHECKING
 
 from .models import Chunk, SearchFilter, _EMB_DTYPE, dedupe_by_content_hash, dedupe_by_occurrence
 
@@ -51,37 +53,239 @@ def _lexical_haystack(chunk: Chunk) -> str:
     return f"{chunk.content.lower()} {' '.join(clean_parts)}"
 
 
-def rerank_chunks(query: str, ranked: list[Chunk], reranker_provider: Any, cap: int = 60) -> list[Chunk]:
+_MEDIA_FOOTER_RE = re.compile(r"(?:\r?\n)?Media:[^\n]*$")
+_BARE_MEDIA_PLACEHOLDER_RE = re.compile(r"^\[(?:图表|音频):\s*无图注(?:\s*\(P\.\d+\))?\]\s*$")
+_MEDIA_HEADER_RE = re.compile(r"^\[(?:图表|音频):\s*(?P<title>.*?)(?:\s*\(P\.\d+\))?\]\s*$")
+_PLACEHOLDER_TITLES = frozenset({"图表", "音频", "无图注", ""})
+
+
+def _is_media_native(chunk: Chunk) -> bool:
+    return chunk.metadata.get("kind") == "media_native"
+
+
+def _fragment_sort_key(chunk: Chunk) -> tuple[int, str]:
+    raw = chunk.metadata.get("fragment_index", 0)
+    try:
+        idx = int(raw) if raw is not None and not isinstance(raw, bool) else 0
+    except (TypeError, ValueError):
+        idx = 0
+    return (idx, chunk.id)
+
+
+def _extract_proxy_rerank_text(proxy_chunks: Sequence[Chunk], policy: str) -> str | None:
+    """从同 revision/occurrence 的 media_proxy 片段提取可读文本供 reranker 打分。
+
+    返回 None 表示无可打分文本，调用方应退回 vector_only。
+    """
+    if not proxy_chunks:
+        return None
+    ordered = sorted(proxy_chunks, key=_fragment_sort_key)
+    joined = "\n".join(c.content for c in ordered if c.content)
+    # 剥离尾部 Media: <source> / <rev> / <oid> 元数据行，防止哈希/ID 干扰 cross-encoder
+    stripped = _MEDIA_FOOTER_RE.sub("", joined).strip()
+    if not stripped:
+        return None
+    if policy == "proxy_text":
+        if _BARE_MEDIA_PLACEHOLDER_RE.match(stripped):
+            return None
+        return stripped
+    if policy == "caption":
+        parts: list[str] = []
+        lines = stripped.splitlines()
+        in_ocr = False
+        for i, line in enumerate(lines):
+            if i == 0:
+                m = _MEDIA_HEADER_RE.match(line.strip())
+                if m:
+                    title = m.group("title").strip()
+                    if title not in _PLACEHOLDER_TITLES:
+                        parts.append(title)
+                    continue
+            if line.startswith("OCR:"):
+                in_ocr = True
+                ocr_val = line[4:].strip()
+                if ocr_val:
+                    parts.append(ocr_val)
+                continue
+            if line.startswith("Context:") or line.startswith("Media:"):
+                in_ocr = False
+                continue
+            if in_ocr and line.strip():
+                parts.append(line.strip())
+        extracted = "\n".join(parts).strip()
+        return extracted or None
+    return None
+
+
+def resolve_rerank_inputs(
+    candidates: Sequence[Chunk],
+    chunks_by_source: Mapping[str, Sequence[Chunk]],
+    reranker_config: Any,
+) -> tuple[list[str | None], set[int], dict[int, dict[str, Any]]]:
+    """为 candidates[:cap] 解析 rerank 输入文本、跳过下标与元数据注解。
+
+    纯内存、零 SQLite、按 unique source 局部扫描，供单库检索与 fanout 共用。
+    """
+    if not any(_is_media_native(c) for c in candidates):
+        return ([c.content for c in candidates], set(), {})
+
+    raw_modalities = getattr(reranker_config, "modalities", ("text",)) if reranker_config is not None else ("text",)
+    modalities = tuple(str(m).strip().lower() for m in (raw_modalities or ("text",)))
+    policy = str(getattr(reranker_config, "media_policy", "proxy_text") if reranker_config is not None else "proxy_text").strip().lower()
+    has_multimodal_declared = "image" in modalities
+
+    proxy_index: dict[tuple[str, str, str], list[Chunk]] = {}
+    if not has_multimodal_declared and policy in {"proxy_text", "caption"}:
+        native_sources = {c.source for c in candidates if _is_media_native(c)}
+        for src in native_sources:
+            for c in chunks_by_source.get(src, ()):
+                if c.metadata.get("kind") != "media_proxy":
+                    continue
+                rev_id = str(c.metadata.get("revision_id") or "")
+                occ_id = str(c.metadata.get("occurrence_id") or "")
+                if rev_id and occ_id:
+                    proxy_index.setdefault((c.source, rev_id, occ_id), []).append(c)
+
+    doc_texts: list[str | None] = []
+    skip_indices: set[int] = set()
+    annotations: dict[int, dict[str, Any]] = {}
+
+    for idx, chunk in enumerate(candidates):
+        if not _is_media_native(chunk):
+            doc_texts.append(chunk.content)
+            continue
+        if has_multimodal_declared:
+            doc_texts.append(None)
+            skip_indices.add(idx)
+            annotations[idx] = {
+                "rerank_applied": False,
+                "rerank_policy": "vector_only",
+                "rerank_reason": "multimodal_transport_unavailable",
+            }
+            continue
+        if policy == "placeholder":
+            doc_texts.append(chunk.content)
+            annotations[idx] = {"rerank_applied": True, "rerank_policy": "placeholder"}
+            continue
+        if policy == "vector_only":
+            doc_texts.append(None)
+            skip_indices.add(idx)
+            annotations[idx] = {"rerank_applied": False, "rerank_policy": "vector_only"}
+            continue
+        if policy in {"proxy_text", "caption"}:
+            key = (
+                chunk.source,
+                str(chunk.metadata.get("revision_id") or ""),
+                str(chunk.metadata.get("occurrence_id") or ""),
+            )
+            extracted = _extract_proxy_rerank_text(proxy_index.get(key, ()), policy)
+            if extracted:
+                doc_texts.append(extracted)
+                annotations[idx] = {"rerank_applied": True, "rerank_policy": policy}
+            else:
+                doc_texts.append(None)
+                skip_indices.add(idx)
+                annotations[idx] = {
+                    "rerank_applied": False,
+                    "rerank_policy": "vector_only",
+                    "rerank_reason": "proxy_unavailable",
+                }
+            continue
+        doc_texts.append(None)
+        skip_indices.add(idx)
+        annotations[idx] = {"rerank_applied": False, "rerank_policy": "vector_only"}
+
+    return doc_texts, skip_indices, annotations
+
+
+def _apply_rerank_annotation(
+    chunk: Chunk,
+    idx: int,
+    annotations: Mapping[int, Mapping[str, Any]] | None,
+) -> Chunk:
+    meta_update = annotations.get(idx) if annotations else None
+    if meta_update:
+        return replace(chunk, metadata={**chunk.metadata, **meta_update})
+    return replace(chunk)
+
+
+def rerank_chunks(
+    query: str,
+    ranked: list[Chunk],
+    reranker_provider: Any,
+    cap: int = 60,
+    *,
+    doc_texts: Sequence[str | None] | None = None,
+    skip_indices: Iterable[int] | None = None,
+    annotations: Mapping[int, Mapping[str, Any]] | None = None,
+) -> list[Chunk]:
     """Reorder `ranked` with the reranker provider (module-level so the server
     can rerank a merged multi-vault candidate pool with a single API call).
 
+    Supports slot-preserving merge when `skip_indices` or `None` entries in
+    `doc_texts` exclude candidates (e.g. `vector_only` media chunks): skipped
+    chunks stay pinned at their original pre-rerank positions with their
+    original scores, and if nothing is rerankable the HTTP call is skipped.
     Returns the reordered list; on provider failure the input order is kept.
     """
     if not ranked:
         return ranked
+    candidates = ranked[:cap]  # cap rerank payload; never send the whole corpus
+    skipped = (
+        {int(i) for i in skip_indices if 0 <= int(i) < len(candidates)}
+        if skip_indices is not None
+        else set()
+    )
+    rerank_indices = [
+        i
+        for i in range(len(candidates))
+        if i not in skipped
+        and (doc_texts is None or i >= len(doc_texts) or doc_texts[i] is not None)
+    ]
+    if not rerank_indices:
+        return (
+            [_apply_rerank_annotation(c, i, annotations) for i, c in enumerate(candidates)]
+            + [replace(c) for c in ranked[len(candidates):]]
+        )
+    payload_docs = [
+        doc_texts[i]
+        if (doc_texts is not None and i < len(doc_texts) and doc_texts[i] is not None)
+        else candidates[i].content
+        for i in rerank_indices
+    ]
     try:
-        candidates = ranked[:cap]  # cap rerank payload; never send the whole corpus
         if hasattr(reranker_provider, "rerank_or_none"):
-            reranked = reranker_provider.rerank_or_none(query, [chunk.content for chunk in candidates])
+            reranked = reranker_provider.rerank_or_none(query, payload_docs)
         else:
-            reranked = reranker_provider.rerank(query, [chunk.content for chunk in candidates])
+            reranked = reranker_provider.rerank(query, payload_docs)
     except Exception:
         return [replace(c) for c in ranked]
     if not reranked:
         return [replace(c) for c in ranked]
     positions = {int(item["index"]): item for item in reranked if "index" in item}
-    scored_candidates = list(candidates)
-    for index, item in positions.items():
-        if 0 <= index < len(scored_candidates) and "relevance_score" in item:
-            scored_candidates[index] = replace(scored_candidates[index], score=float(item["relevance_score"]))
-        elif 0 <= index < len(scored_candidates):
-            scored_candidates[index] = replace(scored_candidates[index])
-    for index in range(len(scored_candidates)):
-        if index not in positions:
-            scored_candidates[index] = replace(scored_candidates[index])
-    ordered = [scored_candidates[index] for index in positions if 0 <= index < len(scored_candidates)]
-    ordered += [chunk for index, chunk in enumerate(scored_candidates) if index not in positions]
-    return ordered + [replace(c) for c in ranked[len(candidates):]]
+    scored_rerankable: list[Chunk] = []
+    for pos_idx, orig_idx in enumerate(rerank_indices):
+        base = _apply_rerank_annotation(candidates[orig_idx], orig_idx, annotations)
+        item = positions.get(pos_idx)
+        if item is not None and "relevance_score" in item:
+            scored_rerankable.append(replace(base, score=float(item["relevance_score"])))
+        else:
+            scored_rerankable.append(base)
+    ordered_rerankable = [
+        scored_rerankable[pos_idx] for pos_idx in positions if 0 <= pos_idx < len(scored_rerankable)
+    ]
+    ordered_rerankable += [
+        chunk for pos_idx, chunk in enumerate(scored_rerankable) if pos_idx not in positions
+    ]
+    rerank_set = set(rerank_indices)
+    r_iter = iter(ordered_rerankable)
+    result_head: list[Chunk] = []
+    for orig_idx, chunk in enumerate(candidates):
+        if orig_idx in rerank_set:
+            result_head.append(next(r_iter))
+        else:
+            result_head.append(_apply_rerank_annotation(chunk, orig_idx, annotations))
+    return result_head + [replace(c) for c in ranked[len(candidates):]]
 
 
 def cosine(left: Any, right: Any) -> float:
@@ -122,6 +326,16 @@ def query_tokens(query: str) -> list[str]:
             else:
                 tokens.extend("".join(chars[i:i + 2]) for i in range(len(chars) - 1))
     return tokens
+
+
+def _cjk_bigram_runs(query: str) -> list[tuple[str, ...]]:
+    """Return unique bigrams for each CJK run of length >= 2."""
+    runs: list[tuple[str, ...]] = []
+    for piece in _WORD_RE.findall(query):
+        for cjk in _CJK_RE.findall(piece):
+            if len(cjk) >= 2:
+                runs.append(tuple(dict.fromkeys(cjk[i:i + 2] for i in range(len(cjk) - 1))))
+    return runs
 
 
 def fts_query(query: str) -> str | None:
@@ -315,6 +529,9 @@ def search_single_vault(
         except Exception:
             acronym_regex = None
 
+    gated_cjk_runs = [run for run in _cjk_bigram_runs(query) if len(run) >= 3]
+    non_cjk_tokens = [t for t in regular_tokens if not _CJK_RE.fullmatch(t)]
+
     lexical: dict[str, float] = {}
     must_candidates: list[tuple[str, int, str, int]] = []
     for chunk in all_chunks:
@@ -322,7 +539,17 @@ def search_single_vault(
         token_hits = sum(haystack.count(token) for token in regular_tokens)
         acronym_hits = len(acronym_regex.findall(chunk.content)) if acronym_regex is not None else 0
         exact_boost = 1 if query.lower() in haystack else 0
-        lexical[chunk.id] = float(token_hits + acronym_hits * 5.0 + exact_boost * 10)
+        score = float(token_hits + acronym_hits * 5.0 + exact_boost * 10)
+        if gated_cjk_runs and not exact_boost and acronym_hits == 0:
+            has_ascii_hit = any(t in haystack for t in non_cjk_tokens)
+            if not has_ascii_hit:
+                run_passed = any(
+                    sum(1 for bg in run if bg in haystack) >= math.ceil(len(run) / 2)
+                    for run in gated_cjk_runs
+                )
+                if not run_passed:
+                    score = 0.0
+        lexical[chunk.id] = score
         if clean_terms and all(term in haystack for term in clean_terms):
             hits = sum(haystack.count(term) for term in clean_terms)
             try:
@@ -418,7 +645,20 @@ def search_single_vault(
     # 检索内必须返回空」。所以本卡只做**调用内**的按 source 记忆化。
     ranked = owner._filter_visible_chunks(ranked)
     if use_rerank and owner.reranker_provider and ranked:
-        ranked = rerank_chunks(query, ranked, owner.reranker_provider, cap=owner.config.rerank_cap)
+        doc_texts, skip_indices, annotations = resolve_rerank_inputs(
+            ranked[: owner.config.rerank_cap],
+            owner._chunks,
+            getattr(owner.config, "reranker", None),
+        )
+        ranked = rerank_chunks(
+            query,
+            ranked,
+            owner.reranker_provider,
+            cap=owner.config.rerank_cap,
+            doc_texts=doc_texts,
+            skip_indices=skip_indices,
+            annotations=annotations,
+        )
     ranked = owner._filter_visible_chunks(ranked)
 
     if filters is None:

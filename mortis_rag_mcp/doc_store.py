@@ -4302,6 +4302,49 @@ class DocumentStore:
             conn.commit()
             return written
 
+    def replace_source_media_chunk_links(
+        self,
+        *,
+        source: str,
+        revision_id: str,
+        profile_key: str,
+        derived_generation_id: str,
+        links: Sequence[Mapping[str, str]],
+        chunker_fingerprint: str = "",
+    ) -> int:
+        """在单个事务内按 (source, profile_key) 原子替换 media_chunk_links。
+
+        与先 delete_media_chunk_links 再 replace_media_chunk_links 两笔事务相比，
+        消除了并发读取看到空链接的窗口；任意 insert 失败时整笔回滚保留旧链接。
+        """
+        if not (source and profile_key):
+            raise StoreContractError("replace_source_media_chunk_links requires source and profile_key")
+        with self.mutation() as conn:
+            self._ensure_media_links(conn)
+            conn.execute(
+                "DELETE FROM media_chunk_links WHERE profile_key=? AND revision_id IN "
+                "(SELECT r.revision_id FROM document_revisions r "
+                "JOIN documents d ON d.doc_id=r.doc_id WHERE d.source=?)",
+                (profile_key, source),
+            )
+            written = 0
+            for link in links:
+                cursor = conn.execute(
+                    "INSERT OR IGNORE INTO media_chunk_links VALUES (?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        revision_id,
+                        str(link["occurrence_id"]),
+                        profile_key,
+                        str(link.get("chunker_fingerprint") or chunker_fingerprint),
+                        derived_generation_id,
+                        str(link["chunk_id"]),
+                        str(link["relation"]),
+                    ),
+                )
+                written += max(0, int(cursor.rowcount))
+            conn.commit()
+            return written
+
     def delete_media_chunk_links(self, *, source: str = "", revision_id: str = "",
                                  profile_key: str = "") -> int:
         """撤销派生召回（E08-c）：按 source/revision/profile 删除 links，**不动**解析事实与 blob。

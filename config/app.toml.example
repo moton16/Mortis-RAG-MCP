@@ -69,6 +69,16 @@ timeout = 30
 # 卡 4×timeout。
 max_retries = 1
 retry_backoff = 1.0
+# 支持的模态列表（子集：text / image / audio，非空数组）。
+# 边界说明：当前 HTTP reranker 线协议仅接受 list[str]，声明 image 时不会把占位符
+# 冒充原生多模态打分，而是自动退回 vector_only 并写入 rerank_reason 注解。
+modalities = ["text"]
+# media_native 切片在 rerank 阶段的文本策略：
+#   - "proxy_text"（默认）：从同 revision/occurrence 的 media_proxy 提取可读文本（剥离 Media: 行）
+#   - "vector_only"：跳过 rerank HTTP 调用，槽位固定保留原 RRF 分数与顺序
+#   - "caption"：仅提取非占位标题与 OCR 行，缺失时退回 vector_only
+#   - "placeholder"：原样发送 [Media native: ...] 占位文本（兼容旧行为）
+media_policy = "proxy_text"
 # When enabled, provider failure must fall back to base retrieval order.
 
 [chunking]
