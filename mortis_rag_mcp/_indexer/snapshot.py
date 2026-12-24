@@ -15,7 +15,7 @@ from typing import Any, Callable, TYPE_CHECKING
 import zipfile
 
 from .cache_codec import _CacheCodec, _VectorsCodec
-from ..fts import FtsIndex
+from ..fts import FtsIndex, unlink_fts_sidecars
 from ..vector import create_vector_backend
 
 if TYPE_CHECKING:
@@ -616,14 +616,21 @@ def _backup_live_derived(owner: MarkdownIndexer, root: Path) -> list[dict[str, A
 
 def _restore_live_derived(owner: MarkdownIndexer, entries: list[dict[str, Any]]) -> None:
     """回滚：把活派生文件恢复到导入前内容，并让内存态与磁盘一致（§20.2/§20.5）。"""
+    fts_path = Path(owner._fts_cache_path) if owner._fts_cache_path is not None else None
     for entry in entries:
         path: Path = entry["path"]
         try:
             if entry["existed"]:
+                if fts_path is not None and path == fts_path:
+                    _unlink_quietly(path.with_name(path.name + "-wal"))
+                    _unlink_quietly(path.with_name(path.name + "-shm"))
                 path.parent.mkdir(parents=True, exist_ok=True)
                 shutil.copy2(entry["saved"], path)
             else:
-                _unlink_quietly(path)
+                if fts_path is not None and path == fts_path:
+                    unlink_fts_sidecars(path)
+                else:
+                    _unlink_quietly(path)
         except OSError:
             pass
     if owner._fts is not None:
@@ -886,7 +893,7 @@ def _import_snapshot_locked(
     if owner._chunks_cache_path is not None:
         _CacheCodec.dump(owner._chunks_cache_path, owner._chunks_meta(), {})  # type: ignore[arg-type]
     if owner._fts_cache_path is not None:
-        _unlink_quietly(owner._fts_cache_path)
+        unlink_fts_sidecars(owner._fts_cache_path)
     if not owner._vectors_on_disk:
         owner._load_vectors_cache()
     _recreate_fts(owner)
@@ -1197,6 +1204,13 @@ def _recreate_fts(owner: MarkdownIndexer) -> None:
     if owner.config.use_hybrid and owner._fts_cache_path is not None:
         try:
             fts = FtsIndex(owner._fts_cache_path)
-            owner._fts = fts if fts.available else None
-        except Exception:
+            if fts.available:
+                owner._fts = fts
+                if fts.last_error:
+                    owner._fts_error = fts.last_error
+            else:
+                owner._fts_error = fts.last_error or "FTS5 index unavailable"
+                owner._fts = None
+        except Exception as exc:
+            owner._fts_error = f"{type(exc).__name__}: {exc}"
             owner._fts = None

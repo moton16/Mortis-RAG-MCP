@@ -17,16 +17,55 @@ import threading
 from pathlib import Path
 from typing import Any, Iterable
 
-# journal_mode=MEMORY + synchronous=OFF: the index is derived and rebuildable,
-# durability is irrelevant; this buys a big write-speedup on incremental syncs.
-_SCHEMA = """
+# WAL + NORMAL: durable enough to prevent database corruption on unexpected
+# interruption while keeping incremental sync writes fast.
+_SCHEMA_VERSION = 2
+
+_FTS_TABLE_SQL = """
 CREATE VIRTUAL TABLE IF NOT EXISTS chunks_fts USING fts5(
   source UNINDEXED,
   chunk_id UNINDEXED,
   content,
   tokenize = 'trigram'
-);
+)
 """
+
+_SOURCES_TABLE_SQL = """
+CREATE TABLE IF NOT EXISTS chunks_fts_sources(
+  source TEXT NOT NULL,
+  rowid_ref INTEGER NOT NULL
+)
+"""
+
+_SOURCES_INDEX_SQL = """
+CREATE INDEX IF NOT EXISTS idx_fts_sources ON chunks_fts_sources(source)
+"""
+
+_CORRUPTION_MARKERS = ("malformed", "not a database", "corrupt")
+
+
+def _is_corruption_error(exc: BaseException) -> bool:
+    if not isinstance(exc, sqlite3.DatabaseError):
+        return False
+    message = str(exc).lower()
+    return any(marker in message for marker in _CORRUPTION_MARKERS)
+
+
+def unlink_fts_sidecars(path: Path) -> bool:
+    """Unlink an FTS SQLite file and its -wal/-shm sidecars cleanly."""
+    removed = True
+    base = Path(path)
+    for candidate in (
+        base,
+        base.with_name(base.name + "-wal"),
+        base.with_name(base.name + "-shm"),
+    ):
+        try:
+            if candidate.exists():
+                candidate.unlink()
+        except OSError:
+            removed = False
+    return removed
 
 
 class FtsIndex:
@@ -37,21 +76,81 @@ class FtsIndex:
         self.path = Path(path)
         self._lock = threading.RLock()
         self._conn: sqlite3.Connection | None = None
+        self.last_error: str | None = None
 
     # ------------------------------------------------------------------ conn
+
+    @staticmethod
+    def _ensure_schema(conn: sqlite3.Connection) -> None:
+        conn.execute(_FTS_TABLE_SQL)
+        conn.execute(_SOURCES_TABLE_SQL)
+        conn.execute(_SOURCES_INDEX_SQL)
+        conn.execute(f"PRAGMA user_version = {_SCHEMA_VERSION}")
+
+    def _reset_and_unlink(self) -> None:
+        if self._conn is not None:
+            try:
+                self._conn.close()
+            except Exception:
+                pass
+            self._conn = None
+        unlink_fts_sidecars(self.path)
+
+    def _recover_from_corruption(self, exc: BaseException) -> None:
+        self.last_error = f"FTS database recovered from corruption: {exc}"
+        self._reset_and_unlink()
+        try:
+            self._connect()
+        except Exception:
+            pass
 
     def _connect(self) -> sqlite3.Connection:
         if self._conn is None:
             self.path.parent.mkdir(parents=True, exist_ok=True)
-            conn = sqlite3.connect(str(self.path), check_same_thread=False)
-            try:
-                conn.execute("PRAGMA journal_mode=MEMORY")
-                conn.execute("PRAGMA synchronous=OFF")
-                conn.execute(_SCHEMA)
-            except Exception:
-                conn.close()
-                raise
-            self._conn = conn
+            for attempt in range(2):
+                conn = sqlite3.connect(str(self.path), check_same_thread=False)
+                try:
+                    version_row = conn.execute("PRAGMA user_version").fetchone()
+                    version = int(version_row[0]) if version_row else 0
+                    has_tables = (
+                        conn.execute(
+                            "SELECT 1 FROM sqlite_master WHERE type='table' LIMIT 1"
+                        ).fetchone()
+                        is not None
+                    )
+                    if version < _SCHEMA_VERSION and has_tables:
+                        if attempt == 0:
+                            conn.close()
+                            unlink_fts_sidecars(self.path)
+                            self.last_error = (
+                                f"FTS schema upgraded from user_version={version} "
+                                f"to {_SCHEMA_VERSION} (rebuilt)"
+                            )
+                            continue
+                    conn.execute("PRAGMA journal_mode=WAL")
+                    conn.execute("PRAGMA synchronous=NORMAL")
+                    self._ensure_schema(conn)
+                    conn.commit()
+                    self._conn = conn
+                    return conn
+                except sqlite3.DatabaseError as exc:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    if attempt == 0 and _is_corruption_error(exc):
+                        unlink_fts_sidecars(self.path)
+                        self.last_error = f"FTS database recovered from corruption: {exc}"
+                        continue
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    raise
+                except Exception as exc:
+                    try:
+                        conn.close()
+                    except Exception:
+                        pass
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                    raise
         return self._conn
 
     @property
@@ -59,70 +158,153 @@ class FtsIndex:
         """True when the connection opened and the fts5 virtual table exists."""
         with self._lock:
             try:
-                self._connect()
-                row = self._conn.execute(
+                conn = self._connect()
+                row = conn.execute(
                     "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
                 ).fetchone()
                 return row is not None
-            except Exception:
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption_error(exc):
+                    self._recover_from_corruption(exc)
+                    if self._conn is not None:
+                        try:
+                            row = self._conn.execute(
+                                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='chunks_fts'"
+                            ).fetchone()
+                            return row is not None
+                        except Exception as inner:
+                            self.last_error = f"{type(inner).__name__}: {inner}"
+                            return False
+                else:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                return False
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
                 return False
 
     def count(self) -> int:
         with self._lock:
             try:
                 return int(self._connect().execute("SELECT count(*) FROM chunks_fts").fetchone()[0])
-            except Exception:
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption_error(exc):
+                    self._recover_from_corruption(exc)
+                else:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+                return 0
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
                 return 0
 
     # ------------------------------------------------------------- mutation
 
+    @staticmethod
+    def _delete_source_indexed(conn: sqlite3.Connection, source: str) -> None:
+        conn.execute(
+            "DELETE FROM chunks_fts WHERE rowid IN "
+            "(SELECT rowid_ref FROM chunks_fts_sources WHERE source = ?)",
+            (source,),
+        )
+        conn.execute("DELETE FROM chunks_fts_sources WHERE source = ?", (source,))
+
     def upsert_source(self, source: str, chunks: Iterable[Any]) -> None:
-        """Replace all rows of one source (delete-by-source then insert)."""
+        """Replace all rows of one source (indexed delete-by-source then insert)."""
         rows = [(source, chunk.id, chunk.content) for chunk in chunks]
         with self._lock:
             conn = self._connect()
             with conn:
-                conn.execute("DELETE FROM chunks_fts WHERE source = ?", (source,))
-                conn.executemany(
-                    "INSERT INTO chunks_fts(source, chunk_id, content) VALUES (?, ?, ?)", rows
-                )
+                self._delete_source_indexed(conn, source)
+                if rows:
+                    prev_max_rowid = int(
+                        conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM chunks_fts").fetchone()[0]
+                    )
+                    conn.executemany(
+                        "INSERT INTO chunks_fts(source, chunk_id, content) VALUES (?, ?, ?)",
+                        rows,
+                    )
+                    conn.execute(
+                        "INSERT INTO chunks_fts_sources(source, rowid_ref) "
+                        "SELECT source, rowid FROM chunks_fts WHERE rowid > ?",
+                        (prev_max_rowid,),
+                    )
 
     def upsert_sources(self, mapping: Any) -> None:
         """Replace rows for many sources inside **one** transaction.
 
-        issue #15 根因 4：`upsert_source` 是每个 source 一个 `with conn:` 事务
-        （DELETE + executemany），issue 环境 137 个 source = 137 个事务。这里只开
-        一个事务，但保持**同样的写入顺序与「逐 source 先删后插」语义**——先按传入
-        顺序删完全部 source，再按同一顺序插回（source 在 dict 里唯一，故与逐个调用
-        的结果逐条一致）。
+        Empty index fast path skips all DELETE statements and bulk-inserts all
+        rows in one executemany followed by a single mapping table backfill.
+        Non-empty index uses the indexed chunks_fts_sources table to avoid
+        O(N^2) full-table scans on UNINDEXED source columns.
         """
         items = list(mapping.items()) if hasattr(mapping, "items") else list(mapping)
         with self._lock:
             conn = self._connect()
             with conn:
-                for source, _chunks in items:
-                    conn.execute("DELETE FROM chunks_fts WHERE source = ?", (source,))
-                for source, chunks in items:
-                    conn.executemany(
-                        "INSERT INTO chunks_fts(source, chunk_id, content) VALUES (?, ?, ?)",
-                        [(source, chunk.id, chunk.content) for chunk in chunks],
+                is_empty = conn.execute("SELECT 1 FROM chunks_fts LIMIT 1").fetchone() is None
+                if is_empty:
+                    rows = [
+                        (source, chunk.id, chunk.content)
+                        for source, chunks in items
+                        for chunk in chunks
+                    ]
+                    if rows:
+                        conn.executemany(
+                            "INSERT INTO chunks_fts(source, chunk_id, content) VALUES (?, ?, ?)",
+                            rows,
+                        )
+                        conn.execute(
+                            "INSERT INTO chunks_fts_sources(source, rowid_ref) "
+                            "SELECT source, rowid FROM chunks_fts WHERE rowid > ?",
+                            (0,),
+                        )
+                else:
+                    for source, _chunks in items:
+                        self._delete_source_indexed(conn, source)
+                    prev_max_rowid = int(
+                        conn.execute("SELECT COALESCE(MAX(rowid), 0) FROM chunks_fts").fetchone()[0]
+                    )
+                    for source, chunks in items:
+                        chunk_rows = [(source, chunk.id, chunk.content) for chunk in chunks]
+                        if chunk_rows:
+                            conn.executemany(
+                                "INSERT INTO chunks_fts(source, chunk_id, content) VALUES (?, ?, ?)",
+                                chunk_rows,
+                            )
+                    conn.execute(
+                        "INSERT INTO chunks_fts_sources(source, rowid_ref) "
+                        "SELECT source, rowid FROM chunks_fts WHERE rowid > ?",
+                        (prev_max_rowid,),
                     )
 
     def delete_source(self, source: str) -> None:
         with self._lock:
             try:
-                with self._connect():
-                    self._connect().execute("DELETE FROM chunks_fts WHERE source = ?", (source,))
-            except Exception:
-                pass
+                conn = self._connect()
+                with conn:
+                    self._delete_source_indexed(conn, source)
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption_error(exc):
+                    self._recover_from_corruption(exc)
+                else:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
 
     def clear(self) -> None:
         with self._lock:
             try:
-                with self._connect():
-                    self._connect().execute("DELETE FROM chunks_fts")
-            except Exception:
-                pass
+                conn = self._connect()
+                with conn:
+                    conn.execute("DROP TABLE IF EXISTS chunks_fts")
+                    conn.execute("DROP TABLE IF EXISTS chunks_fts_sources")
+                    self._ensure_schema(conn)
+            except sqlite3.DatabaseError as exc:
+                if _is_corruption_error(exc):
+                    self._recover_from_corruption(exc)
+                else:
+                    self.last_error = f"{type(exc).__name__}: {exc}"
+            except Exception as exc:
+                self.last_error = f"{type(exc).__name__}: {exc}"
 
     # --------------------------------------------------------------- query
 
@@ -171,3 +353,8 @@ class FtsIndex:
                 except Exception:
                     pass
                 self._conn = None
+
+    def purge(self) -> bool:
+        with self._lock:
+            self.close()
+            return unlink_fts_sidecars(self.path)

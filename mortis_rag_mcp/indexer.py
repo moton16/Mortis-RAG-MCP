@@ -35,7 +35,7 @@ from .paid_requests import (
     paid_request_guard,
 )
 from .fsnotify import WindowsDirectoryWatcher
-from .fts import FtsIndex
+from .fts import FtsIndex, unlink_fts_sidecars
 from .ingest import INGEST_EXTS
 from .ingest.tables import iter_table_blocks, split_table_into_chunks
 from .providers import EmbeddingProvider, ProviderError, RerankerProvider, _is_loopback_endpoint, create_embedding_provider, create_media_provider, create_reranker_provider
@@ -298,6 +298,8 @@ class MarkdownIndexer:
         self._vectors_db_path: Path | None = None
         self._failed_cache_path: Path | None = None
         self._fts: FtsIndex | None = None
+        self._fts_error: str | None = None
+        self._embedding_endpoint_offline: str | None = None
         self._vector_backend: Any = None
         if self.config.cache.enabled and self.config.cache.dir:
             try:
@@ -313,15 +315,19 @@ class MarkdownIndexer:
             try:
                 self._fts = FtsIndex(self._fts_cache_path)
                 if not self._fts.available:
+                    self._fts_error = self._fts.last_error or "FTS5 index unavailable"
                     self._fts = None
                 else:
+                    if self._fts.last_error:
+                        self._fts_error = self._fts.last_error
                     # Warm-cache upgrade path: chunks were loaded from the .bin
                     # cache, so no file counts as "changed" and sync() alone would
                     # never populate FTS. Rebuild from in-memory chunks whenever
-                    # the row count differs from the chunk count (also covers a
-                    # crash mid-build). Idempotent: upsert is delete-by-source.
+                    # the row count differs from the raw chunk count (also covers
+                    # a crash mid-build).
                     self._fts_ensure_populated()
-            except Exception:
+            except Exception as exc:
+                self._fts_error = f"{type(exc).__name__}: {exc}"
                 self._fts = None
         # Vector backend seam: default memory (numpy brute-force over chunk.embedding);
         # sqlite_vec when configured AND importable, else falls back to memory.
@@ -435,7 +441,10 @@ class MarkdownIndexer:
                     continue
                 try:
                     if cache_file.stat().st_mtime < cutoff:
-                        cache_file.unlink()
+                        if cache_file.suffix == ".sqlite":
+                            unlink_fts_sidecars(cache_file)
+                        else:
+                            cache_file.unlink()
                 except OSError:
                     pass
 
@@ -1169,8 +1178,11 @@ class MarkdownIndexer:
             return
         try:
             self._fts.upsert_sources(list(mapping))
-        except Exception:
+            if self._fts.last_error:
+                self._fts_error = self._fts.last_error
+        except Exception as exc:
             # A broken FTS index must never take the sync down; degrade to off.
+            self._fts_error = getattr(self._fts, "last_error", None) or f"{type(exc).__name__}: {exc}"
             try:
                 self._fts.close()
             except Exception:
@@ -1180,20 +1192,29 @@ class MarkdownIndexer:
     def _fts_ensure_populated(self) -> None:
         """Populate FTS from in-memory chunks when the row count is stale.
 
-        Covers the warm-cache upgrade (no changed files -> sync writes nothing)
-        and crash-mid-build states. Idempotent via delete-by-source upserts.
+        Compares against raw ``self._chunks`` total rather than filtered
+        ``all_chunks()`` so hidden/ignored chunks do not trigger a full rebuild
+        on every startup.
         """
         if self._fts is None:
             return
         try:
-            total = len(self.all_chunks())
-            if total and self._fts.count() != total:
-                # issue #15 根因 4 的同型未修点：此前逐 source 一个事务（DELETE +
-                # executemany），而这条路径被**每次进程启动**的 warm-cache 分支与
-                # kb_import 三条路径（snapshot.py）调用。整批一个事务；写入顺序与
-                # 「逐 source 先删后插」语义由 `FtsIndex.upsert_sources` 保证。
-                self._fts_upsert_many(list(self._chunks.items()))
-        except Exception:
+            total = sum(len(chunks) for chunks in self._chunks.values())
+            current = self._fts.count()
+            if self._fts.last_error:
+                self._fts_error = self._fts.last_error
+            if total and current != total:
+                with self._fts._lock:
+                    self._fts.clear()
+                    self._fts_upsert_many(list(self._chunks.items()))
+            elif total == 0 and current > 0:
+                self._fts.clear()
+        except Exception as exc:
+            self._fts_error = getattr(self._fts, "last_error", None) or f"{type(exc).__name__}: {exc}"
+            try:
+                self._fts.close()
+            except Exception:
+                pass
             self._fts = None
 
     def _fts_delete(self, source: str) -> None:
@@ -1703,7 +1724,10 @@ class MarkdownIndexer:
             except Exception:
                 return False
 
-        return {
+        fts_enabled = self._fts is not None and self._fts.available
+        if self._fts is not None and self._fts.last_error:
+            self._fts_error = self._fts.last_error
+        payload = {
             "files": len(self._chunks),
             "chunks": len(self.all_chunks()),
             "exempt_files": exempt_count,
@@ -1716,13 +1740,18 @@ class MarkdownIndexer:
             "cache_key": self._cache_key(),
             "cache_namespace": self.config.cache.namespace,
             "use_hybrid": self.config.use_hybrid,
-            "fts_enabled": self._fts is not None and self._fts.available,
+            "fts_enabled": fts_enabled,
             "vector_backend": getattr(self._vector_backend, "name", self.config.vector.backend),
             "accel": {
                 "numpy": _has_spec("numpy"),
                 "sqlite_vec": _has_spec("sqlite_vec"),
             },
         }
+        if self._fts_error is not None:
+            payload["fts_error"] = self._fts_error
+        if self._embedding_endpoint_offline is not None:
+            payload["embedding_endpoint_offline"] = self._embedding_endpoint_offline
+        return payload
 
     def _iter_vault_text_files(self) -> list[str]:
         return _exemptions.iter_vault_text_files(self)
@@ -1787,11 +1816,10 @@ class MarkdownIndexer:
                 pass
             self._fts = None
         if self._fts_cache_path is not None:
-            try:
-                if self._fts_cache_path.exists():
-                    self._fts_cache_path.unlink()
-            except OSError:
+            if not unlink_fts_sidecars(self._fts_cache_path):
                 removed = False
+        self._fts_error = None
+        self._embedding_endpoint_offline = None
         try:
             self._vector_backend.purge()
         except Exception:
@@ -1808,7 +1836,6 @@ class MarkdownIndexer:
             for cache_file in (
                 self._chunks_cache_path,
                 self._vectors_cache_path,
-                self._fts_cache_path,
                 self._failed_cache_path,
             ):
                 if cache_file is not None:
@@ -1823,6 +1850,10 @@ class MarkdownIndexer:
                 except Exception:
                     pass
                 self._fts = None
+            if self._fts_cache_path is not None:
+                unlink_fts_sidecars(self._fts_cache_path)
+            self._fts_error = None
+            self._embedding_endpoint_offline = None
         with self._sync_lock:
             self._chunks.clear()
             self._signatures.clear()
@@ -1848,8 +1879,12 @@ class MarkdownIndexer:
                 try:
                     self._fts = FtsIndex(self._fts_cache_path)
                     if not self._fts.available:
+                        self._fts_error = self._fts.last_error or "FTS5 index unavailable"
                         self._fts = None
-                except Exception:
+                    elif self._fts.last_error:
+                        self._fts_error = self._fts.last_error
+                except Exception as exc:
+                    self._fts_error = f"{type(exc).__name__}: {exc}"
                     self._fts = None
                 if self._fts is not None:
                     # issue #15 根因 4：此前逐 source 各开一个事务（137 个 source =
