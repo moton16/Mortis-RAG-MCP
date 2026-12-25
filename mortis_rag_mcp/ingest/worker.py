@@ -8,10 +8,12 @@
 """
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
 import re
+import sqlite3
 import threading
 import time
 import uuid
@@ -1481,6 +1483,38 @@ class VirtualIngestWorker:
         except LocalUnsupported:
             return None
 
+    @staticmethod
+    def _is_retryable_job_error(exc: BaseException) -> bool:
+        """Explicit retryable allowlist for ingest worker failures.
+
+        Preserves explicit ``exc.retryable`` (e.g. paid ``SUBMISSION_UNKNOWN``
+        with ``retryable=False`` must never be downgraded to retryable).
+        """
+        if hasattr(exc, "retryable"):
+            return bool(getattr(exc, "retryable"))
+        if isinstance(exc, (PermissionError, TimeoutError, ConnectionError)):
+            return True
+        if isinstance(exc, sqlite3.OperationalError):
+            msg = str(exc).lower()
+            return "locked" in msg or "busy" in msg
+        if isinstance(exc, OSError):
+            if getattr(exc, "errno", None) in (
+                errno.EACCES,
+                errno.EPERM,
+                errno.EBUSY,
+                errno.ETIMEDOUT,
+                errno.ECONNRESET,
+                errno.ECONNREFUSED,
+                errno.EHOSTUNREACH,
+                errno.ENETUNREACH,
+                errno.EAGAIN,
+                errno.EWOULDBLOCK,
+            ):
+                return True
+            if getattr(exc, "winerror", None) in (5, 32, 33):
+                return True
+        return False
+
     def _loop(self) -> None:
         while not self._stop.is_set():
             store = self._store()
@@ -1495,7 +1529,7 @@ class VirtualIngestWorker:
                     store.fail_job(job.job_id, owner,
                                    error_code=str(getattr(exc, "code_str", "") or type(exc).__name__),
                                    error_summary=str(exc)[:500],
-                                   retryable=bool(getattr(exc, "retryable", False)))
+                                   retryable=self._is_retryable_job_error(exc))
                 except Exception:
                     pass
     def _run_job(self, store: Any, job: Any, owner: str) -> None:

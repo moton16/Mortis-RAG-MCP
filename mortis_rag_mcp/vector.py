@@ -21,6 +21,7 @@ import functools
 import sqlite3
 import threading
 from array import array
+from pathlib import Path
 from typing import Any, Iterable, Protocol, runtime_checkable
 
 from .config import VectorConfig
@@ -399,3 +400,65 @@ def create_vector_backend(config: VectorConfig, indexer: Any, db_path: Any = Non
         if backend.available:
             return backend
     return MemoryVectorBackend(indexer)
+
+
+def read_vectors_from_store(
+    db_path: Any,
+    expected_fingerprint: str,
+    expected_dim: int,
+    chunk_ids: Iterable[str],
+) -> dict[str, array]:
+    """Read-only lookup of vectors from a sibling vault's sqlite_vec store.
+
+    Opens the store with URI ``?mode=ro``, verifies ``vector_space_meta.fingerprint``
+    matches ``expected_fingerprint``, and validates each returned vector has
+    ``len(vector) == expected_dim``. Never writes to the donor; swallows errors
+    and returns ``{}`` (or the valid subset) on missing/corrupt/mismatched stores.
+    """
+    wanted = [str(cid) for cid in chunk_ids if cid]
+    if not wanted or not expected_fingerprint or expected_dim <= 0:
+        return {}
+    path = Path(db_path)
+    if not path.is_file():
+        return {}
+    conn: sqlite3.Connection | None = None
+    out: dict[str, array] = {}
+    try:
+        import sqlite_vec  # type: ignore
+
+        conn = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True)
+        conn.enable_load_extension(True)
+        sqlite_vec.load(conn)
+        conn.enable_load_extension(False)
+        row = conn.execute(
+            "SELECT value FROM vector_space_meta WHERE key = 'fingerprint'"
+        ).fetchone()
+        if row is None or str(row[0]) != expected_fingerprint:
+            return {}
+        for start in range(0, len(wanted), _IN_CHUNK):
+            batch = wanted[start : start + _IN_CHUNK]
+            rows = conn.execute(
+                "SELECT v.chunk_id, d.embedding FROM vec0_chunks d "
+                "JOIN vec_ids v ON v.vid = d.rowid WHERE v.chunk_id IN (%s)"
+                % ",".join("?" * len(batch)),
+                batch,
+            ).fetchall()
+            for chunk_id, blob in rows:
+                if blob is None:
+                    continue
+                try:
+                    vector = array("f")
+                    vector.frombytes(blob)
+                except Exception:
+                    continue
+                if len(vector) == expected_dim:
+                    out[str(chunk_id)] = vector
+    except Exception:
+        return out
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+    return out

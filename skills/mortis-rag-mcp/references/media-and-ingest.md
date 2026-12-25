@@ -1,4 +1,4 @@
-# 媒体与虚拟文档按需参考（main v0.9.1）
+# 媒体与虚拟文档按需参考（main v0.10.0）
 
 仅在读取图片、判断跨模态召回、摄取外部文档或恢复任务时加载；实际调用以当前服务 schema 为准。
 本页区分“已发布解析事实”“派生索引可用”“原生媒体向量”和“宿主展示”，不以其中一项代替其余验收。
@@ -41,7 +41,7 @@
 - refs 每页默认 20 项（配置最多 100）；续页把 `next_media_refs_offset` 传为 `media_refs_offset`。
 - `kb_read` 没有 `revision_id` 入参：每页核对 `revision_id`/`media_refs_revision_id`，换版就丢旧 offset，从 0 重读。
 - 保持正文读取范围一致并核对 `media_refs_text_range`；refs 当前按整份 revision 分页，不是该段配图过滤器。
-- 固定版本核验防止旧 chunk 与新媒体混用；`MEDIA_UNAVAILABLE`/stale 时重新读 source、重新选择地址。
+- 固定版本核验防止旧 chunk 与新媒体混用；`MEDIA_UNAVAILABLE` 按 `reason_code` 细分 `STALE`（重读 source 取当前 revision）、`SOURCE_CHANGED`（源文件变更，先同步）与 `STORE_CONFLICT`（并发代际冲突，`retryable=true` 可直接重试）。
 - `allow_stale=true` 仅用于仍可访问的虚拟 source 存档正文；旧 chunk 严格核版本，媒体读取没有此绕过参数。
 
 ## 4. `kb_read_media` 的真实参数与预算
@@ -88,7 +88,7 @@ metadata 默认不读取完整 blob；inline 返回标准 text + image/audio con
 {"name":"kb_ingest","arguments":{"action":"retry","vault_path":"目标库","job_id":"返回的job_id"}}
 ```
 - 仅兼容且仍有效的完成 checkpoint 可复用；cancelled 重试会清理失去 blob 保护的 checkpoint，不保证零重复解析。
-- `SUBMISSION_UNKNOWN` 或远端 submission 阶段结果不明，即使 state=failed/cancelled 也不重排、不自动补发；先核原任务。
+- worker 仅对显式可重试临时故障（如 `PermissionError`/网络异常/SQLite locked|busy）置 `retryable=true`；`SUBMISSION_UNKNOWN` 或远端 submission 阶段结果不明，即使 state=failed/cancelled 也不重排、不自动补发；先核原任务。
 - job_id 与请求台账 request_id 是两套身份；台账的 `prepared`/`submission_unknown` 未决意图会阻止同身份重发。例外：零成本端点（回环地址 + transport 未配凭据）不落台账；付费端点上超租约（5 分钟）的 `prepared` 仍只由人工 `--abandon-request` 放行。
 - CLI `--list-requests --vault "C:\YourVault"` 只读本机台账；`--vault` 用绝对路径，不是注册库名。
 - 显式 `--abandon-request REQUEST_ID --vault "C:\YourVault"` 只放弃该本机意图，不取消远端、不变成功、不自动 retry。

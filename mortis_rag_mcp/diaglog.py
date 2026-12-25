@@ -334,12 +334,12 @@ def _ensure_rerank_hooked() -> None:
         from ._indexer import search as _s_mod
         _orig_search_rerank = getattr(_s_mod, "rerank_chunks", None)
         if _orig_search_rerank is not None:
-            def _hooked_s_rerank(query: str, ranked: list[Any], reranker_provider: Any, cap: int = 60) -> list[Any]:
+            def _hooked_s_rerank(query: str, ranked: list[Any], reranker_provider: Any, *args: Any, **kwargs: Any) -> list[Any]:
                 trace = _current_trace.get()
                 if trace is None or not getattr(trace.config, "enabled", False):
-                    return _orig_search_rerank(query, ranked, reranker_provider, cap=cap)
+                    return _orig_search_rerank(query, ranked, reranker_provider, *args, **kwargs)
                 t0 = time.perf_counter()
-                res = _orig_search_rerank(query, ranked, reranker_provider, cap=cap)
+                res = _orig_search_rerank(query, ranked, reranker_provider, *args, **kwargs)
                 duration = round((time.perf_counter() - t0) * 1000, 2)
                 trace.add_rerank_ms(duration)
                 return res
@@ -352,12 +352,12 @@ def _ensure_rerank_hooked() -> None:
         from ._server import fanout as _f_mod
         _orig_fanout_rerank = getattr(_f_mod, "rerank_chunks", None)
         if _orig_fanout_rerank is not None:
-            def _hooked_f_rerank(query: str, ranked: list[Any], reranker_provider: Any, cap: int = 60) -> list[Any]:
+            def _hooked_f_rerank(query: str, ranked: list[Any], reranker_provider: Any, *args: Any, **kwargs: Any) -> list[Any]:
                 trace = _current_trace.get()
                 if trace is None or not getattr(trace.config, "enabled", False):
-                    return _orig_fanout_rerank(query, ranked, reranker_provider, cap=cap)
+                    return _orig_fanout_rerank(query, ranked, reranker_provider, *args, **kwargs)
                 t0 = time.perf_counter()
-                res = _orig_fanout_rerank(query, ranked, reranker_provider, cap=cap)
+                res = _orig_fanout_rerank(query, ranked, reranker_provider, *args, **kwargs)
                 duration = round((time.perf_counter() - t0) * 1000, 2)
                 trace.add_rerank_ms(duration)
                 return res

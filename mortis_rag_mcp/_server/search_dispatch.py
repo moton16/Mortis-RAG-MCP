@@ -104,13 +104,20 @@ def _search_single_vault(
         and len(indexer._chunks) == 0
     )
     if is_cold:
-        res_cold = {
-            "status": "indexing",
-            "message": "知识库正在后台进行首次初始化构建与嵌入计算，请稍候...",
-            "progress": r_status["indexing_progress"],
-            "retry_after": 3,
-            "chunks": [],
-        }
+        if not getattr(indexer.config, "sync_enabled", True):
+            res_cold = {
+                "status": "sync_disabled",
+                "message": "自动同步已禁用 (sync_enabled=false)，且当前知识库尚无已加载的磁盘索引缓存。",
+                "chunks": [],
+            }
+        else:
+            res_cold = {
+                "status": "indexing",
+                "message": "知识库正在后台进行首次初始化构建与嵌入计算，请稍候...",
+                "progress": r_status["indexing_progress"],
+                "retry_after": 3,
+                "chunks": [],
+            }
         if compact:
             res_cold["vault"] = v_path
             res_cold["vault_name"] = v_name
@@ -127,6 +134,15 @@ def _search_single_vault(
             )
         return res_cold
 
+    expanded_aliases: dict[str, list[str]] = {}
+    expander = getattr(indexer, "expand_query_aliases", None)
+    if query.strip() and callable(expander):
+        try:
+            expanded_aliases = expander(query) or {}
+        except Exception:
+            expanded_aliases = {}
+
+    atlas_hints: list[dict[str, Any]] = []
     results = indexer.search(
         query,
         top_k,
@@ -134,6 +150,8 @@ def _search_single_vault(
         filters=search_filters,
         dedupe=bool(dedupe),
         exact_terms=exact_terms,
+        alias_expansions=expanded_aliases,
+        atlas_hints_out=atlas_hints,
     )
     if compact:
         res_dict: dict[str, Any] = {
@@ -143,6 +161,10 @@ def _search_single_vault(
         }
     else:
         res_dict = {"chunks": [chunk.to_dict(preview=preview, query_tokens=query_tokens) for chunk in results]}
+    if expanded_aliases:
+        res_dict["expanded_aliases"] = expanded_aliases
+    if atlas_hints:
+        res_dict["atlas_hints"] = atlas_hints
     if r_status["indexing_in_progress"]:
         res_dict["indexing_in_progress"] = True
         res_dict["indexing_progress"] = r_status["indexing_progress"]

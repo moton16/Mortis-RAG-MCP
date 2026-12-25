@@ -10,6 +10,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from ._fs_utils import is_cross_platform_reserved_segment
 from .config import read_toml_file
 
 _thread_local = threading.local()
@@ -98,9 +100,38 @@ def _process_file_lock(lock_path: Path):
         except OSError:
             pass
 
+# v5（Stage 3A）：vaults 条目新增可选 remote_id 字段（老文件没有该键 → ""）。
 # v4（0.7.0）：vaults 条目新增 description 字段（老文件没有该键 → ""）。
 # v3（0.6.0）：vaults 条目新增 solo 布尔字段（老文件没有该键 → False）。
-REGISTRY_VERSION = 4
+REGISTRY_VERSION = 5
+
+_REMOTE_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+
+
+def validate_remote_id(remote_id: str, *, allow_empty: bool = True) -> str:
+    """Validate a WebDAV sync ``remote_id`` against strict URL-safe whitelist.
+
+    Allows ``""`` when ``allow_empty=True`` (meaning unbound). Otherwise accepts
+    only ``^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$``, rejecting ``..``, trailing dots,
+    separators, percent-encoding, query/fragment chars, whitespace, control
+    characters, and Windows reserved device names across all platforms.
+    """
+    if not isinstance(remote_id, str):
+        raise ValueError(f"remote_id must be a string, got {type(remote_id).__name__}")
+    if remote_id == "":
+        if allow_empty:
+            return ""
+        raise ValueError("remote_id must not be empty")
+    if ".." in remote_id or remote_id.endswith("."):
+        raise ValueError(f"invalid remote_id (contains '..' or trailing '.'): {remote_id!r}")
+    if not _REMOTE_ID_RE.fullmatch(remote_id):
+        raise ValueError(
+            "invalid remote_id (must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$): "
+            f"{remote_id!r}"
+        )
+    if is_cross_platform_reserved_segment(remote_id):
+        raise ValueError(f"invalid remote_id (reserved device name): {remote_id!r}")
+    return remote_id
 
 
 def user_config_dir() -> Path:
@@ -160,6 +191,7 @@ class VaultEntry:
     weight: float = 1.0  # 跨库检索时该库分数的放大系数：>1 表示更偏好这个库
     solo: bool = False   # solo 库不参与跨库 fan-out，仅在显式指定 vault_path 时被检索
     description: str = ""  # v4（0.7.0）：库的语义说明（如"数电教材+课件"），供模型定向选库
+    remote_id: str = ""    # v5：可选 WebDAV 远端同步目录标识（空串表示未绑定）
 
 
 class VaultRegistry:
@@ -241,6 +273,13 @@ class VaultRegistry:
                         solo = bool(solo_raw)
                     # description 是 v4 新增字段：老 toml 里没有 → ""（不参与任何旧逻辑，纯元数据）。
                     description = str(raw.get("description", "") or "")
+                    # remote_id 是 v5 新增字段：老 toml 里没有 → ""；脏值安全回退 ""，
+                    # 防止单条手误破坏整个注册表加载。
+                    remote_id_raw = raw.get("remote_id", "")
+                    try:
+                        remote_id = validate_remote_id(remote_id_raw, allow_empty=True)
+                    except ValueError:
+                        remote_id = ""
                     file_entries.append(
                         VaultEntry(
                             path=path_value,
@@ -249,6 +288,7 @@ class VaultRegistry:
                             weight=weight,
                             solo=solo,
                             description=description,
+                            remote_id=remote_id,
                         )
                     )
             elif self.read_status != "unknown":
@@ -292,6 +332,9 @@ class VaultRegistry:
             # 空串不写入，保持老文件干净；序列化与 path/name 同款 json.dumps 防注入。
             if entry.description:
                 lines.append(f"description = {json.dumps(entry.description, ensure_ascii=False)}")
+            if entry.remote_id:
+                safe_remote = validate_remote_id(entry.remote_id, allow_empty=False)
+                lines.append(f"remote_id = {json.dumps(safe_remote, ensure_ascii=False)}")
             lines.append("")
         tmp = self.path.with_name(f"{self.path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
         try:
@@ -317,7 +360,9 @@ class VaultRegistry:
         weight: float = 1.0,
         solo: bool = False,
         description: str = "",
+        remote_id: str = "",
     ) -> VaultEntry:
+        safe_remote = validate_remote_id(remote_id, allow_empty=True)
         with self._lock, _process_file_lock(self._lock_path):
             resolved = str(Path(path).expanduser().resolve())
             entries = self.load()
@@ -331,6 +376,7 @@ class VaultRegistry:
                 weight=float(weight),
                 solo=bool(solo),
                 description=str(description or "").strip(),
+                remote_id=safe_remote,
             )
             entries.append(entry)
             if persist:
@@ -394,6 +440,50 @@ class VaultRegistry:
                     self.save(entries)
                     return entry
             raise ValueError(f"vault not registered: {resolved}")
+
+    def set_remote_id(self, name_or_path: str | os.PathLike[str], remote_id: str) -> VaultEntry:
+        """Bind or clear (``""``) a vault's WebDAV ``remote_id``.
+
+        Accepts either a registered vault display name/folder name or a path;
+        ambiguous display names raise ``ValueError``.
+        """
+        safe_remote = validate_remote_id(remote_id, allow_empty=True)
+        raw = os.fspath(name_or_path)
+        with self._lock, _process_file_lock(self._lock_path):
+            entries = self.load()
+            target_entry: VaultEntry | None = None
+            raw_str = str(raw or "").strip()
+            if not raw_str:
+                raise ValueError("vault name or path is required")
+            # Try exact registered path match first.
+            target_key = normalize_vault_key(raw_str)
+            for entry in entries:
+                if normalize_vault_key(entry.path) == target_key:
+                    target_entry = entry
+                    break
+            if target_entry is None:
+                clean_name = raw_str.strip("\"'").rstrip("/\\").lower()
+                matches = [
+                    e for e in entries if e.name.strip().rstrip("/\\").lower() == clean_name
+                ]
+                if not matches:
+                    matches = [
+                        e
+                        for e in entries
+                        if Path(e.path).name.strip().rstrip("/\\").lower() == clean_name
+                    ]
+                if len(matches) == 1:
+                    target_entry = matches[0]
+                elif len(matches) > 1:
+                    options = ", ".join(f"{e.name} ({e.path})" for e in matches)
+                    raise ValueError(
+                        f"ambiguous vault name '{raw_str}' matches multiple vaults: {options}"
+                    )
+            if target_entry is None:
+                raise ValueError(f"vault not registered: {raw_str}")
+            target_entry.remote_id = safe_remote
+            self.save(entries)
+            return target_entry
 
     def get(self, path: str | os.PathLike[str]) -> VaultEntry | None:
         target = normalize_vault_key(path)

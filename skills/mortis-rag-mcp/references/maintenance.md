@@ -1,13 +1,14 @@
-# 管理、迁移与恢复（v0.9.1，按需读取）
+# 管理、迁移与恢复（v0.10.0，按需读取）
 
 仅在注册、排除、维护、迁移或诊断任务中读本页；正常检索沿入口及检索/媒体参考执行。
 只执行用户指定库、动作与写入范围；查询不授权上传/改配置，注销不授权清事实，迁移不授权覆盖。不另建审批系统。
 
-## 16 个工具按任务分组
+## 17 个工具按任务分组
 
 |任务|工具|
 |---|---|
 |注册与维护（7）|`kb_init`、`kb_init_solo`、`kb_remove`、`kb_describe`、`kb_set_weight`、`kb_exempt`、`kb_rebuild`|
+|请求控制（1）|`kb_request_control`|
 |清点与状态（3）|`kb_list`、`kb_list_files`、`kb_stats`|
 |快照迁移（2）|`kb_export`、`kb_import`|
 |解析任务（1）|`kb_ingest`|
@@ -20,7 +21,9 @@
 - `kb_init_solo`：未注册则建库；普通库原地转 solo；已 solo 幂等确认。转换不动索引/监听，`name` 仅新注册生效。
 - 取消 solo 走 `kb_remove(purge_cache=false)` → `kb_init`；恢复需保留的名称、description、weight，不当元数据无损转换。
 - `kb_remove` 必填 `path`：停监听和摄取 manager、注销，不删笔记目录。默认保留缓存；`purge_cache=true` 只清派生层，保留文档事实/control 账本，以 `cache_purged` 判断清理结果。
-- 16 工具没有解析事实 purge 工具，不臆造参数；`kb_rebuild` 同样保留事实，不等于清空库。
+- 17 工具没有解析事实 purge 工具，不臆造参数；`kb_rebuild` 同样保留事实，不等于清空库。
+- `kb_rebuild` 在文本或原生媒体任一路径为付费端点时需显式 `confirm_cost=true`（布尔，字符串不算）；缺确认只返回 `rebuild=preview` 预览，零副作用、零请求。
+- `kb_request_control` 处理外部付费请求台账：`list/inspect` 只读；`retry` 需 `confirm_repeat_cost=true`（可能重复计费）；`release` 解锁无法判定存活的旧 owner 占用（非 `reserved` 状态同样需确认）；`audit_complete` 复核历史 `complete` 的成果；`prune_audit` 只清终态审计行。变更默认 `dry_run=true`。
 - `kb_set_weight(vault_path, weight)` 只改跨库排序；`kb_describe(vault_path, description)` 写非空具体描述；均不重嵌、不修漏检。
 
 ## 豁免：选对写入面
@@ -81,8 +84,19 @@
 python -m mortis_rag_mcp --app-config "C:\Config\app.toml" --list-requests --vault "C:\Notes"
 python -m mortis_rag_mcp --app-config "C:\Config\app.toml" --abandon-request REQUEST_ID --vault "C:\Notes"
 ```
-- 上述查看/放弃是独立动作，勿无条件连跑；CLI `--vault` 用绝对路径，一次一个 action，`--apply` 仅配迁移。
-- `kb_ingest(action="retry", job_id=实际ID)` 只恢复 virtual 的 failed/cancelled；failed 保有效 checkpoint，cancelled 清失去保护的段。unknown 先解决请求。
+- 上述查看/放弃是独立动作，勿无条件连跑；CLI `--vault` 用绝对路径，一次一个 action，`--apply` 仅配 `--migrate-ingest`、`--request-control` 或 `--sync compact`（后两者不带 `--apply` 就是 dry-run）。
+- `kb_stats` 另暴露 `sync_enabled`（`false` 为只读缓存模式，跳过启动/监听/刷新同步，冷库返回 `sync_disabled` / `disabled (sync_enabled=false)`）、`fts_error`（FTS WAL/损坏自愈或不可用原因，不再刷 stderr）与 `embedding_endpoint_offline`（本机零成本端点离线熔断原因，待办清空后清除；不置付费暂停、不对付费端点发 POST 探活）。
+- 零成本端点（回环地址 + transport 未配凭据）建库时每 32 个文件或 30 秒自动落盘向量（离线退出前 force flush）；后台兜底对账在同步中、待办或离线时自动跳过；`cache.placement="home"` 下可跨库只读复用严格匹配 `embedding_key`/`model_hash`/`dim`/`space_fingerprint`（媒体另核 `alignment_space_id`）的兄弟缓存向量。
+- `kb_ingest(action="retry", job_id=实际ID)` 只恢复 virtual 的 failed/cancelled；failed 保有效 checkpoint，cancelled 清失去保护的段。worker 仅对显式可重试临时故障（如文件占用、网络异常、SQLite locked/busy）自动标 retryable，`SUBMISSION_UNKNOWN` 仍保持不可重试。unknown 先解决请求。
+
+## WebDAV 跨设备索引同步（`[sync]`，默认关闭）
+- 仅同步 `.md/.markdown/.txt` 的 chunks 与 float16 向量；PDF/Office 等 virtual `doc_store` 来源被跳过并计入 `skipped_virtual_sources_count`（跨设备文本层同步暂缓，不在本能力内）。不替代 `kb_export/kb_import`，源文件本身不上传。
+- 需用户先配置 `[sync] enabled=true`、`webdav_url`、`username`、`role`；密码只用 `${ENV}` 占位或 `password_file`，明文 `password` 会触发警告；`http://` 须显式 `allow_insecure_http=true`。不要在对话或日志里回显凭据，也不要代用户填写。
+- `role="publisher"` 才能 `push`/`compact`；`consumer`（默认）只拉取，且启动时（`auto_pull_on_start=true`，仅已绑定库）先拉取再本地对账；consumer 启用同步时不挂自动摄取。`cache.placement="vault"` 与同步冲突，需改 `home`。
+- CLI 一次一个 action，均需用户明确要求：`--sync bind --vault 绝对路径 --remote-id ID`（绑定本机库到远端逻辑 ID，字符集 `[A-Za-z0-9._-]` 最长 64）、`--sync unbind --vault 绝对路径`、`--sync status`（不带 `--vault` 列出全部已绑库；`--vault` 则查单库；已启用同步且配置了 URL 时才对比远端 `head.json`）、`--sync pull --vault ...`、`--sync push --vault ...`（publisher）、`--sync compact --vault ...`（publisher，默认 dry-run，`--apply` 才真正压缩并开启新 epoch）。`--remote-id` 可覆盖已绑定 ID；`--takeover` 仅配 push/compact，显式接管他机仍有效的写入租约。
+- 常见拒绝：`REMOTE_DIVERGED`（远端比本机新，先 `pull`）、`WRITER_LEASE_ACTIVE`（他机持有租约，等待或用户确认后 `--takeover`）、`CONFIG_DRIFT`（本机与远端向量/切块指纹不一致，pull 不改本地；publisher 用 `compact --apply` 换 epoch，勿强改配置绕过）。consumer 本地未同步的编辑受保护，不被远端旧文覆盖。
+- `kb_stats` 的 `sync` 是只读零网络摘要（`enabled/bound/role/remote_id/epoch_id/synced_seq/remote_seq/config_drift/compact_recommended/delta_count/local_conflicts/last_pull_at/last_push_at/last_error`）；`links_stats`（断链摘要）与 `links_error` 来自派生链接索引，同样只读。`kb_read` 默认带紧凑 `nav_hints`，`include_nav=false` 关闭。
+- `--doctor` 增加「WebDAV 跨设备同步」段（只读、不联网、不回显凭据）：检查 `placement=vault` 冲突、明文 `http://`、明文密码与已绑库的 `config_drift`。
 
 ## 迁移、降级与事实恢复
 - 停服务/writer、关句柄，保完整旧副本并在副本验证；新旧 writer 不并行改同库。旧版读不到 virtual-only 事实，降级恢复旧备份，不原地降 schema。

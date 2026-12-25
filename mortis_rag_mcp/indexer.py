@@ -35,10 +35,20 @@ from .paid_requests import (
     paid_request_guard,
 )
 from .fsnotify import WindowsDirectoryWatcher
-from .fts import FtsIndex
+from ._fs_utils import normalize_source_nfc
+from .fts import FtsIndex, unlink_fts_sidecars
+from ._indexer.aliases import AliasResolver
+from ._indexer.links import (
+    LinksIndex,
+    extract_links as _extract_links_fn,
+    find_semantic_neighbors as _find_semantic_neighbors_fn,
+    pack_nav_hints as _pack_nav_hints_fn,
+    unlink_links_sidecars,
+)
 from .ingest import INGEST_EXTS
 from .ingest.tables import iter_table_blocks, split_table_into_chunks
 from .providers import EmbeddingProvider, ProviderError, RerankerProvider, _is_loopback_endpoint, create_embedding_provider, create_media_provider, create_reranker_provider
+from . import request_lifecycle
 from .vector import create_vector_backend
 # v0.8.0 P2：数据模型与缓存编解码提取至私有包 _indexer/（本文件转为 Facade）。
 # 下方 re-export 保持 `from mortis_rag_mcp.indexer import ...` 公开导入面 100% 不变。
@@ -226,6 +236,10 @@ class MarkdownIndexer:
         # 文本后再按 chunk.id 补挂（见 _load_vectors_cache / _attach_pending_vectors）。
         self._pending_vectors: dict[str, Any] = {}
         self.failed_files: dict[str, str] = {}
+        # issue #17：仅进程内抑制重复失败；不落盘，重启即清零。
+        # value = (连续失败次数, 自上次失败起已跳过的同步轮数)。
+        self._embed_failure_quarantine: dict[str, tuple[int, int]] = {}
+        self._embed_quarantine_config_key = ""
         self.persistence_status: dict[str, Any] = {"state": "disabled", "errors": {}}
         self.last_sync: float | None = None
         self._watch_stop = threading.Event()
@@ -278,6 +292,7 @@ class MarkdownIndexer:
             "files_total": 0,
             "chunks_done": 0,
             "chunks_total": 0,
+            "quarantined": 0,
         }
         # v0.9.0 Lane A（C91/C92）：版本化文档库（解析事实）与派生索引分离。
         # 布局只在这里解析路径，store 连接惰性建立——读路径不因为一次查询就建库。
@@ -289,9 +304,17 @@ class MarkdownIndexer:
         self._chunks_cache_loaded: bool = False
         self._vectors_cache_path: Path | None = None
         self._fts_cache_path: Path | None = None
+        self._links_cache_path: Path | None = None
         self._vectors_db_path: Path | None = None
         self._failed_cache_path: Path | None = None
         self._fts: FtsIndex | None = None
+        self._fts_error: str | None = None
+        self._links: LinksIndex | None = None
+        self._links_error: str | None = None
+        self._links_needs_backfill: bool = False
+        self._alias_resolver = AliasResolver()
+        self._sync_status_cache: dict[str, Any] | None = None
+        self._embedding_endpoint_offline: str | None = None
         self._vector_backend: Any = None
         if self.config.cache.enabled and self.config.cache.dir:
             try:
@@ -307,16 +330,27 @@ class MarkdownIndexer:
             try:
                 self._fts = FtsIndex(self._fts_cache_path)
                 if not self._fts.available:
+                    self._fts_error = self._fts.last_error or "FTS5 index unavailable"
                     self._fts = None
                 else:
+                    if self._fts.last_error:
+                        self._fts_error = self._fts.last_error
                     # Warm-cache upgrade path: chunks were loaded from the .bin
                     # cache, so no file counts as "changed" and sync() alone would
                     # never populate FTS. Rebuild from in-memory chunks whenever
-                    # the row count differs from the chunk count (also covers a
-                    # crash mid-build). Idempotent: upsert is delete-by-source.
+                    # the row count differs from the raw chunk count (also covers
+                    # a crash mid-build).
                     self._fts_ensure_populated()
-            except Exception:
+            except Exception as exc:
+                self._fts_error = f"{type(exc).__name__}: {exc}"
                 self._fts = None
+        # Derived links index (Stage 2): rebuildable sidecar SQLite, never blocks init.
+        nav_cfg = getattr(self.config, "navigation", None)
+        if (
+            self._links_cache_path is not None
+            and (nav_cfg is None or (nav_cfg.enabled and nav_cfg.links_enabled))
+        ):
+            self._open_links_index(check_backfill=True)
         # Vector backend seam: default memory (numpy brute-force over chunk.embedding);
         # sqlite_vec when configured AND importable, else falls back to memory.
         self._vector_backend = create_vector_backend(self.config.vector, self, self._vectors_db_path)
@@ -368,6 +402,10 @@ class MarkdownIndexer:
         if legacy and legacy[0] == self._vectors_meta():
             self._vectors_cache_path = legacy_bin
         self._fts_cache_path = fts_dir / f"vault_{key}.fts.sqlite"
+        links_dir = base / "links"
+        if getattr(self.config, "sync_enabled", True):
+            links_dir.mkdir(parents=True, exist_ok=True)
+        self._links_cache_path = links_dir / f"vault_{key}.links.sqlite"
         # sqlite-vec backend keeps its own db (never shares the FTS file).
         # 文件名必须带上 model 与 dimension：vec0 表的维度在建表时就固化了
         # （CREATE VIRTUAL TABLE ... vec0(embedding float[N])），改维度后
@@ -429,7 +467,10 @@ class MarkdownIndexer:
                     continue
                 try:
                     if cache_file.stat().st_mtime < cutoff:
-                        cache_file.unlink()
+                        if cache_file.suffix == ".sqlite":
+                            unlink_fts_sidecars(cache_file)
+                        else:
+                            cache_file.unlink()
                 except OSError:
                     pass
 
@@ -492,6 +533,11 @@ class MarkdownIndexer:
                 control.close()
             except Exception:
                 pass
+        if getattr(self, "_links", None) is not None:
+            try:
+                self._links.close()
+            except Exception:
+                pass
 
     # -------------------------------------------------- 付费请求闸门（C100）
 
@@ -518,14 +564,48 @@ class MarkdownIndexer:
                              normalize_endpoint(str(getattr(config, "endpoint", "") or ""))))
         return hashlib.sha256(material.encode("utf-8")).hexdigest()
 
+    def request_control_mode(self) -> str:
+        """本次实例的请求控制模式（配置驱动；缺省跟随全局默认）。"""
+        config = getattr(self.config, "request_control", None)
+        mode = str(getattr(config, "mode", "") or "").strip().lower()
+        return mode or request_lifecycle.get_request_control_mode()
+
+    def paused_route_fingerprints(self) -> set[str]:
+        """明确暂停的路由：配置 `paused_profiles` ∪ 旧控制库里明确 revoked 的 profile。
+
+        这是**不可变策略快照**的输入，不是审批清单：正常启用配置不派生任何
+        pending approval。空 `paused_profiles` 绝不能被解读成「撤销历史 revoked」。
+        """
+        config = getattr(self.config, "request_control", None)
+        paused = {str(item) for item in (getattr(config, "paused_profiles", ()) or ())}
+        control = self._paid_control_store()
+        if control is not None:
+            try:
+                for row in control.list_payment_authorizations():
+                    if row.get("revoked_at") is not None:
+                        paused.add(str(row.get("profile_fingerprint") or ""))
+            except Exception:
+                # 读不到旧撤销历史时**不**把它当成"无撤销"，交给调用方报
+                # route_policy_unknown。
+                paused.add("\x00unreadable")
+        return {item for item in paused if item}
+
     def _paid_guard_for(self, fingerprint: str, kind: str):
         def guard(profile_fingerprint: str) -> bool:
             if profile_fingerprint != fingerprint:
                 # 装配身份不一致仍拒绝，不能把旧空间用于新配置。
                 return False
+            paused = self.paused_route_fingerprints()
+            if "\x00unreadable" in paused:
+                # 无法确认兼容撤销策略：fail closed（不是"付费日志必需"）。
+                return False
+            if profile_fingerprint in paused:
+                return False
             control = self._paid_control_store()
             if control is None:
-                return False
+                # 旧模式保持 fail closed（无 journal 即拒绝）；新模式手动
+                # query/rerank 不依赖审计写库，后台可用性由续算层单独判定。
+                return request_lifecycle.bounded_resume_enabled(self.request_control_mode())
             return paid_request_guard(control, profile_fingerprint)
         return guard
 
@@ -575,7 +655,8 @@ class MarkdownIndexer:
             item["endpoint_is_loopback"] = _is_loopback_endpoint(str(item.get("endpoint") or ""))
         return rows
 
-    def configure_paid_provider(self, kind: str, provider: Any, profile_fingerprint: str) -> bool:
+    def configure_paid_provider(self, kind: str, provider: Any, profile_fingerprint: str,
+                                *, mode: str = "") -> bool:
         """把持久 journal + 闸门装配到任何 `configure_paid_requests` provider 上。
 
         媒体等新 provider 必须经此装配（§20.7B 覆盖 media）：
@@ -592,18 +673,22 @@ class MarkdownIndexer:
         if getattr(provider, "is_local_free", False) is True:
             return True
         configure(PaidRequestJournal(self._paid_control_store, kind),
-                  self._paid_guard_for(profile_fingerprint, kind), profile_fingerprint)
+                  self._paid_guard_for(profile_fingerprint, kind), profile_fingerprint,
+                  mode=mode)
         return True
 
     def _configure_paid_providers(self) -> None:
+        # 模式**只**装配到本实例持有的 provider 上，不改全局默认：全局默认值属于
+        # 未装配 provider（如测试直接构造）的兼容口径，进程级改动会造成跨库串味。
+        mode = self.request_control_mode()
         self.configure_paid_provider("embed", self.embedding_provider,
-                                     self._embedding_profile.fingerprint)
+                                     self._embedding_profile.fingerprint, mode=mode)
         self.configure_paid_provider("rerank", self.reranker_provider,
-                                     self._reranker_profile_fingerprint())
+                                     self._reranker_profile_fingerprint(), mode=mode)
         # E07：原生媒体 provider 走同一持久 journal/闸门（§20.7B 覆盖 media）。
         if self.media_provider is not None:
             self.configure_paid_provider("media", self.media_provider,
-                                         self.media_provider.profile.fingerprint)
+                                         self.media_provider.profile.fingerprint, mode=mode)
 
     def may_use_paid_profile(self, profile_fingerprint: str, *, kind: str = "embed") -> bool:
         """统一闸门（§20.7B）：embed_missing / query / fanout / rerank / 媒体 / 转录
@@ -786,6 +871,48 @@ class MarkdownIndexer:
                 "ready" if self._chunks_cache_path is not None else "disabled"
             )
 
+    def checkpoint_embeddings(self, bindings, captured_identity=None) -> set[str]:
+        """严格持久化确认：只有**被确认写入**的输入键才返回。
+
+        返回空集表示未确认：调用方必须保留 `result_pending` 并停止本轮后续自动
+        付费批次，不能继续花钱堆积更多未保存结果。
+
+        严格判据（v0.9.2 §7）：
+        * memory 后端：codec 原子写成功（无 persistence error）且 RAM 仍有向量；
+        * disk 后端：后端返回确认写入的 id，且该 id 在 `_disk_vectors` 中；
+        * `_save_cache()` 正常返回、RAM 有向量、后端返回 None 都**不算**确认。
+        """
+        if not bindings:
+            return set()
+        pairs: list[tuple[str, str, Any]] = []
+        for binding in bindings:
+            key = str(binding.get("embedding_key") or "")
+            chunk_id = str(binding.get("chunk_id") or "")
+            if key:
+                pairs.append((key, chunk_id, binding.get("chunk")))
+        if not pairs:
+            return set()
+        on_disk = bool(getattr(self, "_vectors_on_disk", False))
+        if not on_disk and self._vectors_cache_path is None:
+            # 缓存关闭 = 没有任何可确认的持久层，绝不乐观记账。
+            return set()
+        if on_disk:
+            self._flush_vectors_to_disk()
+            confirmed = set()
+            for key, chunk_id, _chunk in pairs:
+                if chunk_id and chunk_id in self._disk_vectors:
+                    confirmed.add(key)
+            return confirmed
+        self._save_cache()
+        if self.persistence_status["errors"].get("vectors"):
+            return set()
+        confirmed = set()
+        for key, chunk_id, chunk in pairs:
+            if chunk is not None and not self._chunk_has_vector(chunk):
+                continue
+            confirmed.add(key)
+        return confirmed
+
     def _record_persistence_error(self, layer: str, path: Path, exc: Exception) -> None:
         self.persistence_status["errors"][layer] = {
             "path": str(path), "errno": getattr(exc, "errno", None), "error": type(exc).__name__,
@@ -865,6 +992,8 @@ class MarkdownIndexer:
            禁止前台主线程阻塞承担几十秒的 embedding 计算，后台启动异步构建并立即返回 False；
         3. 正常增量状态下，在持有锁时快速执行增量对账并返回 True。
         """
+        if not getattr(self.config, "sync_enabled", True):
+            return False
         if self.last_sync is None and self.config.embedding.mode == "external":
             if not self._sync_lock.locked():
                 threading.Thread(target=self._run_sync_quietly, daemon=True, name="vault-init").start()
@@ -1051,6 +1180,7 @@ class MarkdownIndexer:
             "files_total": 0,
             "chunks_done": 0,
             "chunks_total": 0,
+            "quarantined": 0,
         }
         try:
             return self._sync_locked_impl()
@@ -1079,8 +1209,11 @@ class MarkdownIndexer:
             return
         try:
             self._fts.upsert_sources(list(mapping))
-        except Exception:
+            if self._fts.last_error:
+                self._fts_error = self._fts.last_error
+        except Exception as exc:
             # A broken FTS index must never take the sync down; degrade to off.
+            self._fts_error = getattr(self._fts, "last_error", None) or f"{type(exc).__name__}: {exc}"
             try:
                 self._fts.close()
             except Exception:
@@ -1090,28 +1223,230 @@ class MarkdownIndexer:
     def _fts_ensure_populated(self) -> None:
         """Populate FTS from in-memory chunks when the row count is stale.
 
-        Covers the warm-cache upgrade (no changed files -> sync writes nothing)
-        and crash-mid-build states. Idempotent via delete-by-source upserts.
+        Compares against raw ``self._chunks`` total rather than filtered
+        ``all_chunks()`` so hidden/ignored chunks do not trigger a full rebuild
+        on every startup.
         """
         if self._fts is None:
             return
         try:
-            total = len(self.all_chunks())
-            if total and self._fts.count() != total:
-                # issue #15 根因 4 的同型未修点：此前逐 source 一个事务（DELETE +
-                # executemany），而这条路径被**每次进程启动**的 warm-cache 分支与
-                # kb_import 三条路径（snapshot.py）调用。整批一个事务；写入顺序与
-                # 「逐 source 先删后插」语义由 `FtsIndex.upsert_sources` 保证。
-                self._fts_upsert_many(list(self._chunks.items()))
-        except Exception:
+            total = sum(len(chunks) for chunks in self._chunks.values())
+            current = self._fts.count()
+            if self._fts.last_error:
+                self._fts_error = self._fts.last_error
+            if total and current != total:
+                with self._fts._lock:
+                    self._fts.clear()
+                    self._fts_upsert_many(list(self._chunks.items()))
+            elif total == 0 and current > 0:
+                self._fts.clear()
+        except Exception as exc:
+            self._fts_error = getattr(self._fts, "last_error", None) or f"{type(exc).__name__}: {exc}"
+            try:
+                self._fts.close()
+            except Exception:
+                pass
             self._fts = None
 
     def _fts_delete(self, source: str) -> None:
         if self._fts is not None:
             self._fts.delete_source(source)
 
+    # ------------------------------------------------- 导航派生索引（Stage 2）
+
+    def _open_links_index(self, *, check_backfill: bool = False) -> None:
+        if self._links_cache_path is None:
+            self._links = None
+            return
+        # Read-only sync_enabled=false mode must not eagerly create an empty links.sqlite.
+        if not getattr(self.config, "sync_enabled", True) and not self._links_cache_path.exists():
+            self._links = None
+            return
+        try:
+            idx = LinksIndex(self._links_cache_path)
+            if not idx.available:
+                self._links_error = idx.last_error or "Links index unavailable"
+                self._links = None
+                return
+            if idx.last_error:
+                self._links_error = idx.last_error
+            self._links = idx
+            if (
+                check_backfill
+                and getattr(self.config, "sync_enabled", True)
+                and not idx.has_any_links()
+                and any(s.lower().endswith((".md", ".markdown")) for s in self._chunks)
+            ):
+                self._links_needs_backfill = True
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+            self._links = None
+
+    def _visible_source_set(self) -> set[str]:
+        return {chunk.source for chunk in self.all_chunks()}
+
+    def _links_upsert_many(self, texts_by_source: dict[str, str]) -> None:
+        if self._links is None or not texts_by_source:
+            return
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not (nav_cfg.enabled and nav_cfg.links_enabled):
+            return
+        try:
+            visible = self._visible_source_set()
+            mapping = {
+                src: _extract_links_fn(text, src)
+                for src, text in texts_by_source.items()
+                if src in visible and src.lower().endswith((".md", ".markdown"))
+            }
+            if mapping:
+                self._links.upsert_sources(mapping)
+                if self._links.last_error:
+                    self._links_error = self._links.last_error
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+
+    def _links_delete(self, source: str) -> None:
+        if self._links is not None:
+            self._links.delete_source(source)
+
+    def _links_reconcile(self) -> None:
+        if self._links is None:
+            return
+        try:
+            self._links.reconcile_targets(self._visible_source_set())
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+
+    def _links_backfill_from_disk(self, files: Iterable[Path]) -> bool:
+        if self._links is None or not getattr(self.config, "sync_enabled", True):
+            return False
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not (nav_cfg.enabled and nav_cfg.links_enabled):
+            return False
+        try:
+            visible = self._visible_source_set()
+            mapping: dict[str, list[dict[str, Any]]] = {}
+            for path in files:
+                source = self._source(path)
+                if source not in visible or not source.lower().endswith((".md", ".markdown")):
+                    continue
+                try:
+                    text = path.read_bytes().decode("utf-8-sig")
+                except Exception:
+                    continue
+                mapping[source] = _extract_links_fn(text, source)
+            if mapping:
+                self._links.upsert_sources(mapping)
+            self._links_needs_backfill = False
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+            return True
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def invalidate_navigation_derived(self) -> None:
+        """Invalidate derived link & alias caches (e.g. after remote sync pull)."""
+        resolver = getattr(self, "_alias_resolver", None)
+        if resolver is not None:
+            resolver.invalidate()
+        links = getattr(self, "_links", None)
+        if links is not None:
+            links.clear()
+        self._links_error = None
+        if getattr(self.config, "sync_enabled", True) and links is not None:
+            self._links_needs_backfill = True
+
+    def expand_query_aliases(
+        self,
+        query: str,
+        *,
+        visible_chunks: Iterable[Chunk] | None = None,
+    ) -> dict[str, list[str]]:
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and (not nav_cfg.enabled or not nav_cfg.alias_expansion_enabled):
+            return {}
+        max_exp = int(getattr(nav_cfg, "alias_max_expansions", 5)) if nav_cfg is not None else 5
+        resolver = getattr(self, "_alias_resolver", None)
+        if resolver is None:
+            return {}
+        return resolver.expand_query(
+            self, query, max_expansions=max_exp, visible_chunks=visible_chunks
+        )
+
+    def nav_hints_for_read(
+        self,
+        *,
+        source: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        chunk_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not nav_cfg.enabled:
+            return None
+        max_bytes = int(getattr(nav_cfg, "nav_max_bytes", 600)) if nav_cfg is not None else 600
+        max_out = int(getattr(nav_cfg, "max_outlinks", 5)) if nav_cfg is not None else 5
+        max_bl = int(getattr(nav_cfg, "max_backlinks", 5)) if nav_cfg is not None else 5
+        sem_limit = int(getattr(nav_cfg, "semantic_neighbors", 3)) if nav_cfg is not None else 3
+        sem_min = float(getattr(nav_cfg, "semantic_min_score", 0.55)) if nav_cfg is not None else 0.55
+
+        links_hint: dict[str, Any] | None = None
+        if (
+            self._links is not None
+            and (nav_cfg is None or nav_cfg.links_enabled)
+            and self._links.available
+        ):
+            visible = self._visible_source_set()
+            visible_nfc: set[str] = set()
+            for item in visible:
+                try:
+                    visible_nfc.add(normalize_source_nfc(item))
+                except ValueError:
+                    visible_nfc.add(item)
+            try:
+                src_nfc = normalize_source_nfc(source)
+            except ValueError:
+                src_nfc = source
+            if src_nfc in visible_nfc:
+                outlinks = self._links.get_outlinks(src_nfc, visible_sources=visible_nfc, limit=max_out)
+                backlinks, total_bl = self._links.get_backlinks(src_nfc, visible_sources=visible_nfc, limit=max_bl)
+                if outlinks or backlinks or total_bl:
+                    links_hint = {
+                        "outlinks": outlinks,
+                        "backlinks": backlinks,
+                        "total_backlinks": total_bl,
+                    }
+
+        neighbors: list[dict[str, Any]] = []
+        if sem_limit > 0:
+            neighbors = _find_semantic_neighbors_fn(
+                self,
+                source,
+                start_line=start_line,
+                end_line=end_line,
+                chunk_id=chunk_id,
+                limit=sem_limit,
+                min_score=sem_min,
+            )
+
+        return _pack_nav_hints_fn(links_hint, neighbors, max_bytes)
+
     def _chunk_has_vector(self, chunk: Chunk) -> bool:
         return _sync_engine.chunk_has_vector(self, chunk)
+
+    def resume_recoverable_probe(self):
+        """恢复/审计扫描的成果核验回调（v0.9.2 §5）。
+
+        返回的 closure 内部缓存 chunk id 索引，可跨多个批次复用；判据与
+        `checkpoint_embeddings` 一致（磁盘后端只认后端确认写入的 id）。
+        磁盘后端下 closure 会**按需**从 vec0 重建 RAM 记账集合：冷进程里该集合
+        还是空集，不补建就会把「本进程还没读过磁盘」误判成「磁盘上没有向量」。
+        重建失败时抛错（而不是返回空集），由调用方按「核验不可用」处理。
+        """
+        return _sync_engine._resume_verifier(self)
 
     def _stamp_embedding_keys(self) -> None:
         return _sync_engine._stamp_embedding_keys(self)
@@ -1409,6 +1744,8 @@ class MarkdownIndexer:
         *,
         exact_terms: list[str] | None = None,
         skip_semantic: bool = False,
+        alias_expansions: dict[str, list[str]] | None = None,
+        atlas_hints_out: list[dict[str, Any]] | None = None,
     ) -> list[Chunk]:
         return _search.search_single_vault(
             self,
@@ -1420,6 +1757,8 @@ class MarkdownIndexer:
             dedupe=dedupe,
             exact_terms=exact_terms,
             skip_semantic=skip_semantic,
+            alias_expansions=alias_expansions,
+            atlas_hints_out=atlas_hints_out,
         )
 
     @staticmethod
@@ -1602,7 +1941,10 @@ class MarkdownIndexer:
             except Exception:
                 return False
 
-        return {
+        fts_enabled = self._fts is not None and self._fts.available
+        if self._fts is not None and self._fts.last_error:
+            self._fts_error = self._fts.last_error
+        payload = {
             "files": len(self._chunks),
             "chunks": len(self.all_chunks()),
             "exempt_files": exempt_count,
@@ -1615,13 +1957,27 @@ class MarkdownIndexer:
             "cache_key": self._cache_key(),
             "cache_namespace": self.config.cache.namespace,
             "use_hybrid": self.config.use_hybrid,
-            "fts_enabled": self._fts is not None and self._fts.available,
+            "fts_enabled": fts_enabled,
             "vector_backend": getattr(self._vector_backend, "name", self.config.vector.backend),
             "accel": {
                 "numpy": _has_spec("numpy"),
                 "sqlite_vec": _has_spec("sqlite_vec"),
             },
         }
+        if self._fts_error is not None:
+            payload["fts_error"] = self._fts_error
+        if self._links is not None and self._links.available:
+            visible = self._visible_source_set()
+            payload["links_stats"] = self._links.broken_summary(
+                visible_sources=visible, sample_limit=10
+            )
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+        if self._links_error is not None:
+            payload["links_error"] = self._links_error
+        if self._embedding_endpoint_offline is not None:
+            payload["embedding_endpoint_offline"] = self._embedding_endpoint_offline
+        return payload
 
     def _iter_vault_text_files(self) -> list[str]:
         return _exemptions.iter_vault_text_files(self)
@@ -1669,6 +2025,7 @@ class MarkdownIndexer:
             self._failed_cache_path = None
             # 缓存整体丢弃，失败名单也随之作废（它只是缓存的附属观测数据）。
             self.failed_files.clear()
+            self._embed_failure_quarantine.clear()
             self._stat_cache.clear()
             self._virtual_sha_cache.clear()
             self._stat_seen_ns.clear()
@@ -1685,11 +2042,22 @@ class MarkdownIndexer:
                 pass
             self._fts = None
         if self._fts_cache_path is not None:
-            try:
-                if self._fts_cache_path.exists():
-                    self._fts_cache_path.unlink()
-            except OSError:
+            if not unlink_fts_sidecars(self._fts_cache_path):
                 removed = False
+        self._fts_error = None
+        if self._links is not None:
+            try:
+                self._links.close()
+            except Exception:
+                pass
+            self._links = None
+        if self._links_cache_path is not None:
+            if not unlink_links_sidecars(self._links_cache_path):
+                removed = False
+        self._links_error = None
+        self._links_needs_backfill = False
+        self._alias_resolver.invalidate()
+        self._embedding_endpoint_offline = None
         try:
             self._vector_backend.purge()
         except Exception:
@@ -1706,7 +2074,6 @@ class MarkdownIndexer:
             for cache_file in (
                 self._chunks_cache_path,
                 self._vectors_cache_path,
-                self._fts_cache_path,
                 self._failed_cache_path,
             ):
                 if cache_file is not None:
@@ -1721,6 +2088,21 @@ class MarkdownIndexer:
                 except Exception:
                     pass
                 self._fts = None
+            if self._fts_cache_path is not None:
+                unlink_fts_sidecars(self._fts_cache_path)
+            self._fts_error = None
+            if self._links is not None:
+                try:
+                    self._links.close()
+                except Exception:
+                    pass
+                self._links = None
+            if self._links_cache_path is not None:
+                unlink_links_sidecars(self._links_cache_path)
+            self._links_error = None
+            self._links_needs_backfill = False
+            self._alias_resolver.invalidate()
+            self._embedding_endpoint_offline = None
         with self._sync_lock:
             self._chunks.clear()
             self._signatures.clear()
@@ -1730,6 +2112,7 @@ class MarkdownIndexer:
             self._stat_confirmations.clear()
             self.fast_path_warnings.clear()
             self.failed_files.clear()
+            self._embed_failure_quarantine.clear()
             self._visible_docs_cache = None
             self._ignore_matcher_cache = None
             self._disk_vectors.clear()
@@ -1738,6 +2121,12 @@ class MarkdownIndexer:
                     self._vector_backend.purge()
                 except Exception:
                     pass
+            nav_cfg = getattr(self.config, "navigation", None)
+            if (
+                self._links_cache_path is not None
+                and (nav_cfg is None or (nav_cfg.enabled and nav_cfg.links_enabled))
+            ):
+                self._open_links_index(check_backfill=False)
             result = self._sync_locked()
             # _sync_locked's FTS hooks are no-ops while _fts is None; recreate the
             # index instance so the rebuild actually repopulates it.
@@ -1745,8 +2134,12 @@ class MarkdownIndexer:
                 try:
                     self._fts = FtsIndex(self._fts_cache_path)
                     if not self._fts.available:
+                        self._fts_error = self._fts.last_error or "FTS5 index unavailable"
                         self._fts = None
-                except Exception:
+                    elif self._fts.last_error:
+                        self._fts_error = self._fts.last_error
+                except Exception as exc:
+                    self._fts_error = f"{type(exc).__name__}: {exc}"
                     self._fts = None
                 if self._fts is not None:
                     # issue #15 根因 4：此前逐 source 各开一个事务（137 个 source =

@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/moton16/Mortis-RAG-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/moton16/Mortis-RAG-MCP/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Version: 0.9.1](https://img.shields.io/badge/Version-0.9.1-blue.svg)](CHANGELOG_user.md)
+[![Version: 0.10.0](https://img.shields.io/badge/Version-0.10.0-blue.svg)](CHANGELOG_user.md)
 
 English | [简体中文](README.md)
 
@@ -11,18 +11,45 @@ English | [简体中文](README.md)
 
 ---
 
-## 🚀 Current Release: v0.9.1 (Fix & Performance Patch)
+## 🚀 Current Release: v0.10.0 (Link Navigation · `_atlas/` Clue Pages · Universal WebDAV Index Sync)
 
-v0.9.1 fixes local zero-cost inference endpoints being wrongly blocked by the paid-request gate (which could stall indexing for a long time) and substantially improves search and rebuild performance on large vaults. The fail-closed gate for paid endpoints is unchanged.
+v0.10.0 lets you follow clues from one note to the next, and lets several computers share one already-built index. It adds note-link and similar-content navigation, automatic query alias expansion, `_atlas/` clue-page guardrails, and cross-device index sync for any standard WebDAV storage. It includes everything from v0.9.2 (including the read-only index mode `[index] sync_enabled = false`).
 
-- 🛡️ **Zero-cost endpoints are no longer blocked**: an endpoint on a loopback address (e.g. `127.0.0.1`) with no API credential is no longer recorded in the paid ledger, nor dragged down by historical unresolved intents; the fail-closed side guarding real billing is untouched.
-- 🔓 **Unresolved requests no longer freeze indexing forever**: a failed ledger write gets one compensating retry; a `prepared` intent on a zero-cost endpoint is released after its lease, while `submission_unknown` still requires manual reconciliation.
-- 🔎 **Observable blockage**: `kb_stats` gains `paid_route_blocked`, naming the one intent actually blocking each request kind (present only when something is genuinely blocked).
-- ⚡ **Faster and cheaper**: document reads per search drop from 3 to 1 (measured 0 once sync is warm). On the same machine and script, median `kb_search` went 36.1 ms → 20.3 ms on 2,892 documents / 9,316 chunks — a probe-relative record, not a cross-environment guarantee; one `kb_rebuild` now runs a single full sync round (cold 3 → 1, warm 2 → 1).
+- 🧭 **Read one note, follow the trail to the next**: `kb_read` now attaches a short list of related clues by default — which notes this note links to, which notes link back to it, and other notes or chapters with similar content. The size is capped; pass `include_nav=false` to turn it off.
+- 🔤 **Automatic alias expansion**: `aliases` in note frontmatter and an optional `_glossary.md` at the vault root are expanded into extra synonym queries at search time, and the response tells you which terms were expanded.
+- 🗂️ **`_atlas/` clue-page guardrails**: summary-style notes that you or an AI keep under `_atlas/` are returned as separate "second-hand clues" and never push out primary-source hits; when read they are labeled "not first-hand fact", and you are told to re-read the original if a source note has changed or been exempted.
+- ☁️ **Universal WebDAV cross-device index sync (off by default)**: build the index once on a strong machine and publish it; other devices pull it and search immediately, avoiding repeated indexing and paid embedding. Works with any standard WebDAV service (Nextcloud, Synology, Alist, Jianguoyun, ...). Only the index of `.md` / `.markdown` / `.txt` notes is synced — your source files are never uploaded — and the password can come from an environment variable or a password file.
+- 🧊 **Read-only mode still works**: `[index] sync_enabled = false` still means "read the existing index only, no automatic scanning", independent of WebDAV sync.
+- ⏳ **Not included yet**: cross-device sync of parsed PDF / Office document content is not provided yet and is planned for a later release.
+- 🔧 **No extra upgrade steps**: all new features have defaults, existing indexes and vector caches do not need rebuilding, and `config/app.toml.example` gained matching commented examples.
 
 ---
 
-## 🏁 Previous Milestone: v0.9.0 (Major Feature Release)
+## 🏁 Previous Milestone: v0.9.2 (Paid Request Audit & Billing Safety Patch)
+
+v0.9.2 makes the external paid-endpoint path **auditable, actionable, and never double-billed**: exactly one physical POST per call with no automatic retry, unknown results hold only the affected background batch instead of freezing the whole index, and a new `kb_request_control` tool gives you explicit operator exits. Data layout and existing config stay backward compatible.
+
+- 🔒 **One call = one send, never billed twice**: 429 / 5xx / network errors / invalid JSON are classified and raised, never retried with backoff; paid POSTs **do not follow 3xx**, so `Authorization` is never forwarded to a redirect target and an already-sent request is never misclassified as "not sent" and re-sent.
+- 🎛️ **Unknown results hold only the affected batch**: a component-level lease ledger plus a resume table hold only the impacted background inputs instead of freezing an entire profile; `retry` / `release` are explicit operator exits.
+- 🧭 **New 17th tool `kb_request_control`**: inspect unknown-result holds, explicitly paused routes, and legacy records awaiting disposition, then act on them (`retry` / `abandon` / `release` / `pause_route` / `resume_route` / `resolve_legacy` / `audit_complete` / `prune_audit`); defaults to `dry_run=true` — no network, no watcher.
+- 💰 **`kb_rebuild` previews before it bills**: when either the text or native media path points at a paid endpoint you must pass `confirm_cost=true`; otherwise you get a preview with zero requests and zero side effects.
+- 🩺 **Two copy-paste-broken diagnostics fixed**: bare `python -m mortis_rag_mcp --doctor` is no longer rejected with exit 2 by the `--vault` gate; paid embed / rerank probes no longer always fail. `kb_export`'s `overwrite` is now declared in its tool schema.
+- 🧩 **Text modality declaration & failure isolation (issue #17)**: `[embedding].input_modality_declaration` accepts `none` / `typed` / `hint` (default `none` stays OpenAI-compatible); text HTTP failures produce bounded summaries and repeated failures back off per source; local zero-cost builds checkpoint every 32 files / 30s, fallback scans pause while busy/pending/offline, and ingest retries only explicitly retryable transient errors.
+- 🧊 **Read-only index mode `[index] sync_enabled = false`**: loads existing disk cache only and skips startup/watch/refresh sync; cold vaults report `sync_disabled` / `disabled (sync_enabled=false)` instead of `indexing`, and `kb_stats` exposes `sync_enabled`.
+- 🖼️ **Rerank media policy & error split (issue #18)**: `[reranker]` adds `modalities = ["text"]` and `media_policy = "proxy_text"` (`proxy_text` | `vector_only` | `caption` | `placeholder`); declaring `"image"` currently falls back to `vector_only` over text-only HTTP; fanout avoids double-weighting non-reranked chunks; media links replace atomically per source and read errors split `STALE` / `SOURCE_CHANGED` / `STORE_CONFLICT`.
+- 🛡️ **Retrieval, reuse & index resilience (issues #21 / #22)**: Route C CJK bigram coverage gate filters noisy long queries; read-only sibling-cache vector reuse in `placement = "home"` checks key/model/dim/space; local zero-cost endpoints fail fast when offline (`embedding_endpoint_offline`); FTS uses WAL + indexed source table with automatic corruption/legacy recovery (`fts_error`); a single plain file read/decode/embed failure no longer flips the whole generation `stale` and disables all vectors. `.gitignore` now ignores `config/*.bak*`.
+
+---
+
+## 🏁 Earlier Milestone: v0.9.1 (Fix & Performance Patch)
+
+- 🛡️ **Zero-cost endpoints are no longer blocked**: an endpoint on a loopback address (e.g. `127.0.0.1`) with no API credential is no longer recorded in the paid ledger; the fail-closed side guarding real billing is untouched.
+- 🔓 **Unresolved requests no longer freeze indexing forever**: a failed ledger write gets one compensating retry; a `prepared` intent on a zero-cost endpoint is released after its lease.
+- ⚡ **Faster and cheaper**: document reads per search drop from 3 to 1; one `kb_rebuild` now runs a single full sync round (cold 3 → 1, warm 2 → 1).
+
+---
+
+## 🏁 Earlier Milestone: v0.9.0 (Major Feature Release)
 
 v0.9.0 marks a comprehensive architectural leap and officially relicenses under the business-friendly **Apache License 2.0**, bringing the following core advancements:
 
@@ -38,6 +65,9 @@ Full release notes and upgrade details can be found in [CHANGELOG_user.md](CHANG
 ---
 
 ## 🌟 Key Features
+
+- 🧭 **Link navigation & alias expansion (0.10.0)**: `kb_read` attaches note-link and similar-content clues by default, searches expand `aliases` / `_glossary.md`, and `_atlas/` clue pages arrive as separate second-hand clues.
+- ☁️ **Universal WebDAV cross-device index sync (0.10.0, off by default)**: build and publish on one device, pull and use on the others; works with Nextcloud / Synology / Alist / Jianguoyun and other standard WebDAV services.
 
 - 🖼️ **Cross-Modal Text-to-Image & Media Read (0.9.0)**: Direct semantic retrieval of embedded images via natural language queries; `kb_read_media` accurately inspects and returns media chunks bounded by `budget_bytes` to prevent context buffer overflow.
 - 🏢 **Non-Invasive Virtual Doc Store (0.9.0)**: Decoupled parsing storage keeps your note directory 100% pristine; provides section-level crash recovery and multi-generational atomic publication.
@@ -59,9 +89,9 @@ Full release notes and upgrade details can be found in [CHANGELOG_user.md](CHANG
 
 ---
 
-## 🛠️ Complete MCP Tools (16 Tools)
+## 🛠️ Complete MCP Tools (17 Tools)
 
-Mortis'RAG MCP provides 16 standardized MCP tools covering the entire lifecycle from vault registration and hybrid retrieval to multimodal media inspection and document maintenance:
+Mortis'RAG MCP provides 17 standardized MCP tools covering the entire lifecycle from vault registration and hybrid retrieval to multimodal media inspection and document maintenance:
 
 ### 1. Vault Management & Multi-Vault Routing
 | Tool | Description |
@@ -77,7 +107,7 @@ Mortis'RAG MCP provides 16 standardized MCP tools covering the entire lifecycle 
 | Tool | Description |
 |---|---|
 | `kb_search` | Hybrid vector & keyword search (supports multi-vault scoping, path filters, pagination, `preview`, `compact`, and `exact_terms`) |
-| `kb_read` | Read raw notes (supports line ranges, `chunk_id` in-place expansion, `[[wikilink]]` stems, or `heading` sections) |
+| `kb_read` | Read raw notes (supports line ranges, `chunk_id` in-place expansion, `[[wikilink]]` stems, or `heading` sections; **since 0.10.0** it attaches link / similar-content clues by default, `include_nav=false` turns them off) |
 | `kb_read_media` | **(New in 0.9.0)** Read embedded images and media by `revision_id` and `occurrence_id` with strict `budget_bytes` control |
 
 ### 3. Document Ingestion & Parsing
@@ -91,7 +121,8 @@ Mortis'RAG MCP provides 16 standardized MCP tools covering the entire lifecycle 
 | `kb_stats` | Inspect vault stats, file counts, chunk counts, model profiles, and acceleration status |
 | `kb_list_files` | Browse indexed files with pagination and directory prefix filtering |
 | `kb_exempt` | Manage ignore rules and per-file exemptions with instant effect |
-| `kb_rebuild` | Force a clean rebuild of keyword and vector indexes for a vault |
+| `kb_rebuild` | Force a clean rebuild of keyword and vector indexes for a vault; requires `confirm_cost=true` when text or native media points at a paid endpoint (otherwise returns a preview with zero requests) |
+| `kb_request_control` | **(New in 0.9.2)** Local ledger for external paid requests: inspect unknown-result holds, paused routes, and legacy dispositions, then act explicitly (`retry`, `abandon`, `release`, `pause_route`, `resume_route`, `resolve_legacy`, `audit_complete`, `prune_audit`); defaults to `dry_run=true` |
 | `kb_export` | Export vault metadata, weights, and configuration backup snapshots |
 | `kb_import` | Restore metadata and report decoupled index build status (`index_state`) |
 

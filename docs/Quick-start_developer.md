@@ -10,7 +10,7 @@
 ## 1. 30 秒版：这是什么
 
 Mortis'RAG MCP 是一个**本地 Markdown 知识库 RAG 服务器**，通过 MCP 协议（stdio +
-换行分隔 JSON-RPC，协议版本 `2025-06-18`）向 AI agent 提供 16 个 `kb_*` 工具：
+换行分隔 JSON-RPC，协议版本 `2025-06-18`）向 AI agent 提供 17 个 `kb_*` 工具：
 注册任意文件夹为知识库 → 后台增量索引（切块 + embedding + FTS）→ 三路混合检索
 （FTS5 BM25 + 向量余弦 + bigram 词法，RRF 融合）→ rerank → 返回结构化 chunks。
 
@@ -22,6 +22,17 @@ Mortis'RAG MCP 是一个**本地 Markdown 知识库 RAG 服务器**，通过 MCP
 2. **不绑定任何路径**：知识库关系存用户级注册表 `~/.mortis_rag_mcp/vaults.toml`（兼容旧名 `~/.vault_mcp/vaults.toml`），仓库零个人配置。
 3. **按实际能力降级**：FTS/reranker 等失败可降级，但配置无效、版本不符及媒体不可用应返回可见错误；不承诺所有路径永不报错。
 4. **注释解释"为什么"**：代码里大量注释记录的是"曾经踩过的坑"，删注释等于拆地雷标识。
+
+### 1.0 0.10.0 特性范围（2026-12-24）
+
+建立在 0.9.2 + `[index] sync_enabled` 之上（取代 PR #19）。工具数仍 17，`dependencies = []`，`doc_store.SCHEMA_VERSION = 1`，`REGISTRY_VERSION = 5`，全量基线 `1597 passed, 14 skipped, 3 deselected`。改动面与不变量见 `PROJECT_GUIDE.md` 「0.10.0 增量」与 4.13。动手前注意：
+
+- **新模块边界**：`_fs_utils.py` / `_indexer/atlas.py` / `_indexer/sync_codec.py` / `webdav.py` 是纯标准库叶子，不要让它们反向 import `config/doc_store/indexer/server`。
+- **派生层不进指纹**：`links/` 索引、`sync/` 状态、`[navigation]` / `[sync]` / `[atlas]` 不得参与 chunk id、缓存 meta 或 embedding 指纹；`AppConfig` 尾部字段顺序 `request_control, navigation, sync, atlas` 只追加不插入。
+- **跨设备身份**：同步的向量空间只认 `embedding_capabilities.portable_vector_fingerprint`（排除 endpoint / 凭据）与 `chunks_fingerprint`，不要用本机 `profile.fingerprint` 做跨机判据。
+- **锁序与网络**：`sync.lock → _sync_lock → _cache_lock`；下载与编解码校验在 `_sync_lock` 之外；读工具不联网（`kb_stats["sync"]` 是零网络只读摘要）。
+- **测试不打真实网络**：WebDAV 相关用例用本机回环 fake server 或注入 `client=`（`remote_sync.status/push/pull/compact` 均接受），不要连真实网盘。
+- **Stage 5 推迟**：PDF/Office `doc_store` virtual 文本层跨设备同步本版本不做；virtual chunk 在 push 侧计入 `skipped_virtual_sources_count`，pull 侧保留本地。不要在现有管线里顶带实现。
 
 ### 1.1 0.9 候选开发入口（2026-10-08）
 
@@ -45,7 +56,29 @@ Mortis'RAG MCP 是一个**本地 Markdown 知识库 RAG 服务器**，通过 MCP
 中途仅相关单文件，全量在整合末或 CI。不要写默认 `%TEMP%`，不要共用 basetemp。
 本地完成检查后只 `git add -- 明确路径` 并及时 commit，保留 hooks，不自动远端操作。
 
-### 1.2 0.9.1 补丁范围（2026-10-10）
+### 1.2 0.9.2 补丁范围（2026-10-12）
+
+补丁版本：新增 1 个工具（`kb_request_control`，共 17 个）、1 个配置键
+（`[embedding].input_modality_declaration`）、`doc_store` 新增续算表（惰性补齐，旧库兼容）。
+改动面与不变量见 `PROJECT_GUIDE.md` 的「0.9.2 增量」。动手前注意三条：
+
+- **付费路径零自动重发是硬约束**：`_JsonHttpProvider` 不再重试/退避，任何新增外部调用点
+  都不得自行包重试循环；「结果未知」只能 hold，不能当可重试失败。测试桩若要模拟 provider，
+  注意 `_send_once` 现在支持 `defer_success`（用 `accepts_keyword` 判签名，旧桩照旧工作）。
+- **付费 POST 必须走模块出口**：新增外部请求一律用 `providers.urlopen`（不注册
+  `HTTPRedirectHandler`），不要直接 `urllib.request.urlopen`；`ingest/mineru` 用
+  `mineru._urlopen`，测试注入缝也随之改变（patch `urllib.request.urlopen` 对它已失效）。
+- **未知结果是组件级占用**：判断「能否再次发送」要看 `embedding_components` 的 active 状态，
+  不要用旧的 profile 级冻结口径；新增后台发送路径必须考虑是否 `reserve_embedding_batch`
+  （`RequestContext.ledger_managed` 决定是否走意图级闸门）。
+- **追加项（`sync_enabled` / #18 / #21 / #22 / #17 A1-A2-A4）**：
+  `[index] sync_enabled=false` 为只读缓存模式（跳过启动/监听/刷新，返回 `sync_disabled`）；
+  `[reranker]` 新增 `modalities`/`media_policy`（HTTP 仍仅文本，声明 `"image"` 退回 `vector_only` + `multimodal_transport_unavailable`），`fanout` 用 `_TrackingReranker` 防未重排切片重复乘权，链接替换走 `replace_source_media_chunk_links()`；
+  Route C 加 CJK bigram 覆盖门槛（`M >= 3` 非精确命中需 `>= ceil(M/2)`），同 `home` namespace 兄弟缓存按 `embedding_key`/`model_hash`/`dim`/`space_fingerprint`（媒体另加 `alignment_space_id`）只读复用；
+  `fts.py` 切 `WAL + NORMAL` / `user_version=2` / `chunks_fts_sources` 并上报 `fts_error`；`run_sync()` 隔离普通物理文件失败，但 `_vector_route_allowed()` 对 `stale`/`failed` 仍严格阻断；
+  `is_local_free` 具备 32 文件 / 30s 周期 `checkpoint_embeddings` 与离线 fail-fast 熔断（绝不置 `_embedding_paused`、不探测付费端点），`watch_fallback_interval` 在忙碌/待办/离线时跳过，`VirtualIngestWorker` 使用显式 `retryable` 白名单并保持 `SUBMISSION_UNKNOWN` 不可重试。
+
+### 1.3 0.9.1 补丁范围（2026-10-10）
 
 补丁版本：无工具 schema / 配置键 / 文档库 schema / 数据布局变更。改动面与不变量见
 `PROJECT_GUIDE.md` 的「0.9.1 增量」；逐 commit 技术流水见 `Changelog_developer.md` 的
@@ -65,14 +98,21 @@ issue #12/#13/#15 条目。动手前注意三条：
 Mortis-RAG-MCP/
 ├── mortis_rag_mcp/          # 包本体（~25260 行 / 42 个 .py，v0.8.0 模块化拆分架构）
 │   ├── __main__.py          # 入口：python -m mortis_rag_mcp --serve-mcp-stdio
-│   ├── config.py            # 配置加载（956 行）
+│   ├── config.py            # 配置加载（956 行，含 v0.10.0 NavigationConfig / SyncConfig / AtlasConfig）
+│   ├── _fs_utils.py         # v0.10.0 叶子底座：路径归一化、跨平台保留名、跨进程文件锁
+│   ├── webdav.py            # v0.10.0 纯标准库 RFC 4918 WebDAV 客户端
 │   ├── registry.py          # 用户级知识库注册表（384 行）
-│   ├── server.py            # MCP 协议层 + 16 个公开工具路由表与轻量入口
+│   ├── server.py            # MCP 协议层 + 17 个公开工具路由表与轻量入口
 │   ├── _server/             # 服务端路由与跨库编排私有包
 │   │   ├── search_dispatch.py # 单库/Scoped/全局检索路由与入参规范化
 │   │   └── fanout.py          # 跨库候选聚合、权重计算、去重、rerank、全局/分组分页
 │   ├── indexer.py           # MarkdownIndexer Facade、向后兼容 re-export 与生命周期（1695 行）
 │   ├── _indexer/            # 索引器核心实现私有包
+│   │   ├── links.py         # v0.10.0 LinksIndex：派生链接导航索引 + 跨篇语义近邻
+│   │   ├── aliases.py       # v0.10.0 AliasResolver：查询期别名展开（aliases + _glossary.md）
+│   │   ├── atlas.py         # v0.10.0 _atlas/ 护栏：前缀匹配、provenance 检查、atlas_hints 分流
+│   │   ├── sync_codec.py    # v0.10.0 WebDAV 同步二进制编解码 + head.json 清单
+│   │   ├── remote_sync.py   # v0.10.0 status/push/pull/compact 编排（Base + Append-only Delta）
 │   │   ├── models.py        # Chunk、SearchFilter 数据模型与纯去重逻辑
 │   │   ├── cache_codec.py   # _CacheCodec、_VectorsCodec 二进制编解码持久化
 │   │   ├── chunking.py      # 切块算法、正则与表格保护
@@ -112,7 +152,7 @@ AI agent (WorkBuddy/Codex/...)
 ┌─────────────────────────────────────────────┐
 │ server.py  VaultMcpServer                    │  协议层：initialize / tools/list /
 │  - _tool_definitions()  工具 schema          │  tools/call 分发、参数归一化、
-│  - call_tool()          16 个工具入口        │  跨库 fan-out 合并、库级权重
+│  - call_tool()          17 个工具入口        │  跨库 fan-out 合并、库级权重
 │  - _fanout_search()     跨库检索             │
 └──────┬───────────────────┬──────────────────┘
        │                   │
@@ -204,7 +244,7 @@ stdin 一行 JSON → handle() → method=="tools/call"
 | `config.py` | TOML 加载、`${ENV_VAR}` 插值、配置链 `--app-config` > `MORTIS_RAG_CONFIG` > `VAULT_MCP_CONFIG` > `~/.mortis_rag_mcp/config.toml` > `~/.vault_mcp/config.toml` > 默认 | `load_config()` | 新配置项必须给默认值 + example 文件同步加注释；`AppConfig.vault_path` 会被 `__post_init__` 特殊处理 |
 | `registry.py` | vaults.toml 读写（**原子写 tmp+replace**，跨进程排他锁 Windows `msvcrt.locking`/POSIX `fcntl.flock`） | `VaultRegistry.add/remove/set_weight/set_solo` | 字符串字段序列化必须 `json.dumps`（曾有 LLM 传入的引号毁掉整个注册表的 bug）；新字段要在 `load()` 里给老文件回退值 |
 | `doctor.py` | 环境自检与 Agent 信任锚（`STATUS.md` / `status.json`）生成器 | `doctor.run()` | 零第三方依赖，探活复用 `providers.py`；核心项门禁防假 VALID；Windows 冲突 4 次退避原子写 |
-| `server.py` | 协议层 + 16 个公开工具路由表与轻量入口 | `call_tool()` / `main()` | 16 个工具显式映射表路由；所有入参统一走 `_normalize_call_arguments()` 归一化；检索分发委托至 `_server/` |
+| `server.py` | 协议层 + 17 个公开工具路由表与轻量入口 | `call_tool()` / `main()` | 17 个工具显式映射表路由；所有入参统一走 `_normalize_call_arguments()` 归一化；检索分发委托至 `_server/` |
 | `doc_store.py` | 版本化文档库：generation/revision/control/job/checkpoint/blob/occurrence；virtual 解析事实的唯一落点 | `DocumentStore` / `document_store_for()` | 事实层不是派生缓存，普通清缓存/`kb_rebuild` 不得碰它，只有显式 purge 才清理；revision/epoch 不得降级 |
 | `media_providers.py` / `providers.py` | 原生媒体 embedding transport 与 embedding/reranker/media provider HTTP 封装 | `create_media_provider()` / `create_*_provider()` | 媒体能力**只**由显式 `media_*` 声明决定，不按 model 名猜协议、不按同维向量推 alignment；本地回环端点缺 journal/guard 时走 `is_local_free` bypass，显式撤销仍生效 |
 | `_server/` | 服务端跨库编排与检索分发私有包 | `dispatch_search()` / `fanout_search()` | 活实例契约（直读 `_indexers`，禁快照化）；跨库 embedding 全局仅计算一次；库级权重在 rerank 完成后乘回 |
@@ -228,6 +268,8 @@ stdin 一行 JSON → handle() → method=="tools/call"
     ├── vault_<key>.vectors.bin     # 向量缓存（float32 + zlib）
     ├── vault_<key>.failed.json     # 失败文件名单（原子写）
     ├── fts/vault_<key>.fts.sqlite  # FTS5 索引
+    ├── links/vault_<key>.links.sqlite  # v0.10.0 派生链接导航索引（可重建）
+    ├── sync/vault_<key>.sync.json  # v0.10.0 WebDAV 同步本地状态（同目录还有 .sync_baseline.json / .sync.lock）
     └── vec/vault_<key>.vec.sqlite  # sqlite_vec 后端（可选）
 ```
 

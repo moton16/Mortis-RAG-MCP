@@ -37,12 +37,41 @@ def _media_error(exc: BaseException) -> dict[str, Any]:
     code = str(getattr(exc, "code", "") or "")
     detail = _detail(exc)
     if code == "STORE_QUOTA_EXCEEDED" or "MEDIA_TOO_LARGE" in detail:
-        return _error("MEDIA_TOO_LARGE", "Media blob exceeds the read budget; use metadata or a smaller variant")
+        return _error(
+            "MEDIA_TOO_LARGE",
+            "Media blob exceeds the read budget; use metadata or a smaller variant",
+            reason_code=code or "MEDIA_TOO_LARGE",
+        )
     if "MEDIA_NOT_FOUND" in detail:
-        return _error("MEDIA_UNAVAILABLE", "Media occurrence is unavailable for this revision")
-    if code in {"STALE", "SOURCE_CHANGED", "STORE_CONFLICT"}:
-        return _error("MEDIA_UNAVAILABLE", "Media address is stale; re-read the source for a current revision")
-    return _error("MEDIA_UNAVAILABLE", "Media address is unavailable or invalid")
+        return _error(
+            "MEDIA_UNAVAILABLE",
+            "Media occurrence is unavailable for this revision",
+            reason_code="MEDIA_NOT_FOUND",
+        )
+    if code == "STALE":
+        return _error(
+            "MEDIA_UNAVAILABLE",
+            "Media address revision is stale; re-read the source for a current revision",
+            reason_code="STALE",
+        )
+    if code == "SOURCE_CHANGED":
+        return _error(
+            "MEDIA_UNAVAILABLE",
+            "Physical source file changed since indexing; re-sync before reading media",
+            reason_code="SOURCE_CHANGED",
+        )
+    if code == "STORE_CONFLICT":
+        return _error(
+            "MEDIA_UNAVAILABLE",
+            "Document store changed concurrently (generation conflict); retry the media read",
+            reason_code="STORE_CONFLICT",
+            retryable=True,
+        )
+    return _error(
+        "MEDIA_UNAVAILABLE",
+        "Media address is unavailable or invalid",
+        **({"reason_code": code} if code else {}),
+    )
 
 
 def _magic_matches(mime: str, data: bytes) -> bool:
