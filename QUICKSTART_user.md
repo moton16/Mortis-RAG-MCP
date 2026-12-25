@@ -79,7 +79,24 @@ python -m mortis_rag_mcp --app-config ".\config\app.toml" --abandon-request REQU
 
 `--doctor` 是显式诊断，可能访问真实端点；STATUS.md 缺失不触发 Agent 自动探活。正常查询直接用已有工具，实际报错再按错误/本地状态排查。
 
-### 0.6 0.9.2 补丁速查
+### 0.6 0.10.0 新功能速查
+
+0.10.0 新增线索导航、别名展开、`_atlas/` 线索页和 WebDAV 跨设备索引同步；全部有默认值，升级不需要重建索引，也不会产生额外模型计费。本版本已包含 0.9.2 的全部内容。
+
+1. **读完一篇顺着线索找下一篇**：`kb_read` 默认附带「相关线索」（这篇链接到哪些笔记、哪些笔记链接到它，以及内容相近的笔记/章节）；篇幅受限，不需要时传 `include_nav=false`。`kb_stats` 里的 `links_stats` 会汇总失效的链接。
+2. **别名自动展开**：在笔记 frontmatter 写 `aliases: [简称, 代号]`，或在库根目录建一个 `_glossary.md` 词表，检索时会自动把它们补充为同义查询，响应里的 `expanded_aliases` 会告诉你展开了哪些词。词表文件名可在 `[navigation] glossary_filename` 改，`alias_expansion_enabled = false` 可整体关闭。
+3. **`_atlas/` 线索页**：把整理类、脉络类的笔记放进库内 `_atlas/` 目录，并在 frontmatter 写 `sources`（来源笔记的库内相对路径列表）与 `updated_at`（日期）。检索时它们单独出现在 `atlas_hints`，不挤占原文命中；读取时带「非一手事实」提示，来源已改动或被豁免会出现警告，请先回读原文再下结论。要查看线索页本身，用 `path_prefix="_atlas/"`。`[atlas] enabled = false` 可关闭。
+4. **WebDAV 跨设备索引同步（默认关闭）**：
+   - 在 `config/app.toml` 取消注释并填写 `[sync]`（参考 `config/app.toml.example` 的示例，兼容 Nextcloud / 群晖 / Alist / 坚果云等标准 WebDAV）；
+   - 绑定：`python -m mortis_rag_mcp --sync bind --vault "库的绝对路径" --remote-id my-notes`；
+   - 发布端（`role = "publisher"`）：`--sync push --vault "库的绝对路径"`；其他设备（默认 `consumer`）：`--sync pull --vault "库的绝对路径"`，启动时也会自动拉取已绑定的库；
+   - 查看状态：`--sync status`（不带 `--vault` 列出全部已绑定的库）；增量太多时用 `--sync compact --vault ...` 预览，加 `--apply` 才真正压缩；另一台设备仍占着发布权时，确认后可加 `--takeover` 接管；
+   - 只同步 `.md` / `.markdown` / `.txt` 的索引，源文件不上传；PDF / Office 文档解析内容的跨设备同步暂未提供；
+   - **凭据安全**：密码用 `password = "${MORTIS_WEBDAV_PASSWORD}"` 配合环境变量，或用 `password_file` 指向只有自己能读的文件，不要把明文密码写进配置；默认只接受 `https://`，仅在本机/内网测试时才把 `allow_insecure_http` 改为 `true`；同步要求 `[cache] placement` 保持默认的 `"home"`；
+   - 两台设备的嵌入模型、模板和切块设置必须一致，否则会提示配置不一致并保持本地索引不变；`--doctor` 可检查常见的同步配置问题。
+5. **只读模式不变**：`[index] sync_enabled = false` 仍表示只读已有索引、不自动扫描，与 WebDAV 同步各管各的。
+
+### 0.7 0.9.2 补丁速查
 
 0.9.2 是付费请求审计与计费安全补丁，不改变数据布局与已有配置项，升级不需要额外步骤（新增第 17 个工具 `kb_request_control` 与 `[embedding].input_modality_declaration` 配置键，均为可选）。
 
@@ -92,7 +109,7 @@ python -m mortis_rag_mcp --app-config ".\config\app.toml" --abandon-request REQU
 7. **只读索引模式 `[index] sync_enabled = false`**：设为 `false` 仅加载已有磁盘索引供检索，跳过启动/监听/刷新同步；未建库时返回 `sync_disabled` / `disabled (sync_enabled=false)`，状态在 `kb_stats["sync_enabled"]` 中可见。
 8. **重排媒体策略（issue #18）**：`[reranker]` 新增 `modalities = ["text"]` 与 `media_policy = "proxy_text"`（可选 `proxy_text` / `vector_only` / `caption` / `placeholder`）。当前 HTTP 重排仅支持文本，若声明 `"image"` 会自动退回 `vector_only`。`.gitignore` 已忽略 `config/*.bak*`。
 
-### 0.7 0.9.1 补丁速查
+### 0.8 0.9.1 补丁速查
 
 0.9.1 是修复与性能补丁，不改变数据布局、配置项与工具签名，升级不需要额外步骤。
 

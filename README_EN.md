@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/moton16/Mortis-RAG-MCP/actions/workflows/ci.yml/badge.svg)](https://github.com/moton16/Mortis-RAG-MCP/actions/workflows/ci.yml)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
-[![Version: 0.9.2](https://img.shields.io/badge/Version-0.9.2-blue.svg)](CHANGELOG_user.md)
+[![Version: 0.10.0](https://img.shields.io/badge/Version-0.10.0-blue.svg)](CHANGELOG_user.md)
 
 English | [简体中文](README.md)
 
@@ -11,7 +11,21 @@ English | [简体中文](README.md)
 
 ---
 
-## 🚀 Current Release: v0.9.2 (Paid Request Audit & Billing Safety Patch)
+## 🚀 Current Release: v0.10.0 (Link Navigation · `_atlas/` Clue Pages · Universal WebDAV Index Sync)
+
+v0.10.0 lets you follow clues from one note to the next, and lets several computers share one already-built index. It adds note-link and similar-content navigation, automatic query alias expansion, `_atlas/` clue-page guardrails, and cross-device index sync for any standard WebDAV storage. It includes everything from v0.9.2 (including the read-only index mode `[index] sync_enabled = false`).
+
+- 🧭 **Read one note, follow the trail to the next**: `kb_read` now attaches a short list of related clues by default — which notes this note links to, which notes link back to it, and other notes or chapters with similar content. The size is capped; pass `include_nav=false` to turn it off.
+- 🔤 **Automatic alias expansion**: `aliases` in note frontmatter and an optional `_glossary.md` at the vault root are expanded into extra synonym queries at search time, and the response tells you which terms were expanded.
+- 🗂️ **`_atlas/` clue-page guardrails**: summary-style notes that you or an AI keep under `_atlas/` are returned as separate "second-hand clues" and never push out primary-source hits; when read they are labeled "not first-hand fact", and you are told to re-read the original if a source note has changed or been exempted.
+- ☁️ **Universal WebDAV cross-device index sync (off by default)**: build the index once on a strong machine and publish it; other devices pull it and search immediately, avoiding repeated indexing and paid embedding. Works with any standard WebDAV service (Nextcloud, Synology, Alist, Jianguoyun, ...). Only the index of `.md` / `.markdown` / `.txt` notes is synced — your source files are never uploaded — and the password can come from an environment variable or a password file.
+- 🧊 **Read-only mode still works**: `[index] sync_enabled = false` still means "read the existing index only, no automatic scanning", independent of WebDAV sync.
+- ⏳ **Not included yet**: cross-device sync of parsed PDF / Office document content is not provided yet and is planned for a later release.
+- 🔧 **No extra upgrade steps**: all new features have defaults, existing indexes and vector caches do not need rebuilding, and `config/app.toml.example` gained matching commented examples.
+
+---
+
+## 🏁 Previous Milestone: v0.9.2 (Paid Request Audit & Billing Safety Patch)
 
 v0.9.2 makes the external paid-endpoint path **auditable, actionable, and never double-billed**: exactly one physical POST per call with no automatic retry, unknown results hold only the affected background batch instead of freezing the whole index, and a new `kb_request_control` tool gives you explicit operator exits. Data layout and existing config stay backward compatible.
 
@@ -27,7 +41,7 @@ v0.9.2 makes the external paid-endpoint path **auditable, actionable, and never 
 
 ---
 
-## 🏁 Previous Milestone: v0.9.1 (Fix & Performance Patch)
+## 🏁 Earlier Milestone: v0.9.1 (Fix & Performance Patch)
 
 - 🛡️ **Zero-cost endpoints are no longer blocked**: an endpoint on a loopback address (e.g. `127.0.0.1`) with no API credential is no longer recorded in the paid ledger; the fail-closed side guarding real billing is untouched.
 - 🔓 **Unresolved requests no longer freeze indexing forever**: a failed ledger write gets one compensating retry; a `prepared` intent on a zero-cost endpoint is released after its lease.
@@ -51,6 +65,9 @@ Full release notes and upgrade details can be found in [CHANGELOG_user.md](CHANG
 ---
 
 ## 🌟 Key Features
+
+- 🧭 **Link navigation & alias expansion (0.10.0)**: `kb_read` attaches note-link and similar-content clues by default, searches expand `aliases` / `_glossary.md`, and `_atlas/` clue pages arrive as separate second-hand clues.
+- ☁️ **Universal WebDAV cross-device index sync (0.10.0, off by default)**: build and publish on one device, pull and use on the others; works with Nextcloud / Synology / Alist / Jianguoyun and other standard WebDAV services.
 
 - 🖼️ **Cross-Modal Text-to-Image & Media Read (0.9.0)**: Direct semantic retrieval of embedded images via natural language queries; `kb_read_media` accurately inspects and returns media chunks bounded by `budget_bytes` to prevent context buffer overflow.
 - 🏢 **Non-Invasive Virtual Doc Store (0.9.0)**: Decoupled parsing storage keeps your note directory 100% pristine; provides section-level crash recovery and multi-generational atomic publication.
@@ -90,7 +107,7 @@ Mortis'RAG MCP provides 17 standardized MCP tools covering the entire lifecycle 
 | Tool | Description |
 |---|---|
 | `kb_search` | Hybrid vector & keyword search (supports multi-vault scoping, path filters, pagination, `preview`, `compact`, and `exact_terms`) |
-| `kb_read` | Read raw notes (supports line ranges, `chunk_id` in-place expansion, `[[wikilink]]` stems, or `heading` sections) |
+| `kb_read` | Read raw notes (supports line ranges, `chunk_id` in-place expansion, `[[wikilink]]` stems, or `heading` sections; **since 0.10.0** it attaches link / similar-content clues by default, `include_nav=false` turns them off) |
 | `kb_read_media` | **(New in 0.9.0)** Read embedded images and media by `revision_id` and `occurrence_id` with strict `budget_bytes` control |
 
 ### 3. Document Ingestion & Parsing

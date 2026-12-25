@@ -2174,3 +2174,43 @@ issue #12/#13 付费闸门与 issue #15 性能四条根因的修复随本补丁�
 - 定向回归（`cf51601`，13 个文件）：**188 passed**。
 - 未在本地运行 `MORTIS_REQUIRE_EXTRAS=1`（本地缺 `pymupdf`）。
 - 文档同步：本提交更新 `config/app.toml.example`、`CHANGELOG_user.md`、`QUICKSTART_user.md`、`README.md`、`README_EN.md`、`docs/PROJECT_GUIDE.md`、`docs/Quick-start_developer.md`、`docs/Changelog_developer.md` 及 `skills/mortis-rag-mcp/`（并补齐 `README_EN.md` 工具数 16 → 17 与 `kb_request_control`/`confirm_cost`）。
+
+### [REL-v0.10.0] — Vodyanitsaaa,2026-12-24,Antigravity,Claude Sonnet 5.5 (High) — feat(release): v0.10.0 图谱导航 · 查询别名 · `_atlas/` 护栏 · 通用 WebDAV 跨设备索引同步（含 v0.9.2 收口）
+
+> **基线与归属**：从 `afe2de5`（`origin/release/v0.9.2`，PR #19）切出 `release/v0.10.0`，保留 v0.9.2 全部修复与 `[index] sync_enabled`（默认 `true`），在其上落地 Stage 1–4；本发版 PR 合入 `main` 后取代并关闭 PR #19。版本号 `0.9.2 → 0.10.0`。**Stage 5（PDF/Office 等 `doc_store` virtual 文本层的跨设备同步）明确推迟**，不在本版本。
+>
+> **提交结构**：Commit 1 `feat(nav,atlas,sync)`（`mortis_rag_mcp/` Stage 1–4 实现 + 10 个新测试文件）；Commit 2 `chore(release)`（版本号、`config/app.toml.example`、用户/开发文档、`skills/mortis-rag-mcp/`）。
+
+**代码改动概况（详见 `PROJECT_GUIDE.md`「0.10.0 增量」与 4.13）**
+
+- **Stage 1 共享底座**：新增叶子模块 `_fs_utils.py`（`normalize_source_nfc`、`is_cross_platform_reserved_segment`、`exclusive_file_lock` / `FileLockError` / `FileLockTimeoutError`；仅标准库，不得反向 import 高层模块）；`doc_store.py` 的文件锁实现改为复用该底座（删除内联 `_FileMutex` / `_try_os_lock` / `_release_os_lock` 等重复实现，行为不变）。
+- **Stage 2 链接导航与查询别名**：
+  - `_indexer/links.py`：`LinksIndex` sidecar SQLite（WAL + `synchronous=NORMAL` + `user_version=1`，损坏自愈并清 `-wal/-shm`），纯派生可重建，不进 `doc_store` / snapshot v2 / `Chunk.metadata` / `chunks.bin`；含只读跨篇/跨章语义近邻查询。
+  - `_indexer/aliases.py`：`AliasResolver`（frontmatter `aliases` + `[navigation].glossary_filename`，默认 `_glossary.md`），纯内存惰性缓存，豁免 / `rag:false` / `.vaultignore` 来源的别名不进入全局展开；`indexer.invalidate_navigation_derived()` 统一失效。
+  - `indexer.py` / `server.py`：`kb_read` 新增可选 `include_nav`（默认 `true`），非空时附带受 `nav_max_bytes` 保护的 `nav_hints`；`kb_stats` 追加 `links_stats`（断链摘要，仅统计可见来源）与 `links_error`。`_server/search_dispatch.py` 在检索时展开别名并以顶层 `expanded_aliases` 返回；`[index] sync_enabled=false` 且无既有 sidecar 时不从磁盘 backfill 链接索引。
+- **Stage 4 `_atlas/` 护栏**：`_indexer/atlas.py`（`is_atlas_source` / `inspect_atlas_provenance` / `partition_atlas_chunks`，对豁免/忽略/隐藏来源严格脱敏）；`search.py` / `_server/fanout.py` / `server.py` 接线——默认检索把 `_atlas/` chunk 分流为顶层 `atlas_hints`（受 `[atlas].max_hints` 限制，紧凑预算裁剪时优先于 `expanded_aliases` 与一手 `chunks`），显式 `path_prefix="_atlas/"` 正常返回；`kb_read` 读 `_atlas/` 带 `layer="atlas"` / `source_notice` / `stale_warnings`；跨库 fan-out 合并 `atlas_hints` 与 `expanded_aliases` 并去重。
+- **Stage 3 通用 WebDAV 跨设备索引同步**：
+  - `webdav.py`（纯标准库 RFC 4918 客户端，复用 `providers._NO_REDIRECT_OPENER`，默认 `https://`，拒绝内嵌 `user:pass@`，幂等请求才重试、尊重 `Retry-After`，`ETag` / `If-Match` → `WebDavPreconditionFailed`）；`_indexer/sync_codec.py`（`VMSCB` / `VMSCF` / `VMSCD` v1 + `HeadManifest`）；`_indexer/remote_sync.py`（`status` / `push` / `pull` / `compact`，Base + Append-only Delta，锁序 `sync.lock → _sync_lock → _cache_lock`，网络与校验在 `_sync_lock` 之外）。仅同步 `.md/.markdown/.txt` 的 chunks 与 float16 向量；virtual `doc_store` chunk 计入 `skipped_virtual_sources_count`。
+  - `embedding_capabilities.portable_vector_spec` / `portable_vector_fingerprint`（排除 endpoint / 凭据）+ `chunks_fingerprint` 构成 `CONFIG_DRIFT` 判据。
+  - `registry.py`：`REGISTRY_VERSION` 4 → **5**，`VaultEntry.remote_id`（可选，`validate_remote_id` 白名单 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$`）、`VaultRegistry.set_remote_id`。
+  - `server.py`：`--sync {bind,unbind,status,pull,push,compact}`、`--remote-id`、`--takeover`；`--apply` 现可配 `--sync compact`；`--sync status` 免 `--vault`；`kb_stats["sync"]`（只读、零网络 IO）；consumer 启动时先 `pull` 再本地对账且不挂自动摄取 hook。`doctor.check_sync`（`placement=vault` 冲突、明文 `http://`、明文密码、`config_drift`）。
+- **配置**：`config.py` 新增 `NavigationConfig` / `SyncConfig` / `AtlasConfig`、`resolve_sync_password`；`AppConfig` 尾部字段顺序固定 `request_control, navigation, sync, atlas`（只追加不插入）；`SyncConfig.password` `repr=False`，`password_plaintext_warning` 由 `load_config` 置位。三者绝不进入缓存 meta / embedding 指纹。
+- **缓存拓扑**：新增 `<cache>/<namespace>/links/vault_<key>.links.sqlite` 与 `<cache>/<namespace>/sync/vault_<key>.{sync.json,sync_baseline.json,sync.lock}`。
+
+**本次发版同步改动（docs/config/skill）**
+
+- 版本号：`mortis_rag_mcp/__init__.py`、`pyproject.toml` → `0.10.0`（`dependencies = []` 不变）；`README.md` / `README_EN.md` badge 与「当前版本」章节、`CHANGELOG_user.md` `## [0.10.0] - 2026-12-24`、`QUICKSTART_user.md` §0.6 新功能速查（v0.9.2 / v0.9.1 速查顺延为 §0.7 / §0.8）。
+- `config/app.toml.example`：追加注释形式的 `[navigation]` / `[atlas]` / `[sync]`（与 `config.py` 键、默认值、范围逐项一致；WebDAV 示例中性，覆盖 Nextcloud / Synology / Alist / 坚果云；`password = "${MORTIS_WEBDAV_PASSWORD}"`、`allow_insecure_http = false`）；`query_template` / `document_template` 保持 `"{text}"`。
+- `docs/PROJECT_GUIDE.md`：新增「0.10.0 增量」、§4.13 新增模块地图、§7 `[navigation]` / `[atlas]` / `[sync]` 配置表、§8 缓存拓扑（`links/`、`sync/`）、§14.2 版本史、§14.3 不变量 10–13；`registry.py` 描述更正为 `REGISTRY_VERSION = 5`。`docs/Quick-start_developer.md`：新增 §1.0 与仓库地图 / 缓存布局条目。`docs/Docs_Folder-descriptions.md`：登记 v0.10.0（不新增 tracked 版本目录，**不入库** `docs/未来方向更新/*`）。
+- `skills/mortis-rag-mcp/`：`SKILL.md` `version` 与标题 → `0.10.0`，新增 WebDAV 同步段；`references/maintenance.md` 标题 → v0.10.0，新增「WebDAV 跨设备索引同步」段（`--sync` 六个动作、`--remote-id`、`--takeover`、`kb_stats` 只读 `sync` / `links_stats`、`--doctor` 同步检查；不含 ` ```json ` 块以免被 `test_skill_contract.py` 当作 MCP 调用校验）。`references/retrieval.md` 的 `_atlas/` / `nav_hints` / `expanded_aliases` 口径随 Stage 4 提交。
+
+**明确未改 / 推迟**
+
+- **Stage 5**：PDF/Office 等 `doc_store` virtual 文本层的跨设备同步推迟，不与现有同步管线混改。
+- 不变量：`dependencies = []`、17 个工具、`doc_store.SCHEMA_VERSION = 1`、`config/app.toml` 与 `scripts/` 不入库。
+
+**验证**
+
+- 全量：**`1597 passed, 14 skipped, 3 deselected`**（较 v0.9.2 基线 `1467 passed` 净增 130 条，新增测试见 `test_shared_foundation.py` / `test_links_navigation.py` / `test_semantic_neighbors.py` / `test_query_alias_expansion.py` / `test_webdav_client.py` / `test_sync_codec.py` / `test_portable_fingerprint_and_registry.py` / `test_remote_sync_e2e.py` / `test_atlas_unit.py` / `test_atlas_guardrails.py`）。
+- 发版文档静态核验：`tests/test_version_sync.py`、`tests/test_beta2_docs_contract.py`、`tests/test_skill_contract.py`、`tests/test_mcp_stdio.py` 靶向通过，`load_config("config/app.toml.example")` 无异常。
+- 未验证：真实第三方 WebDAV 服务（Nextcloud / 群晖 / Alist / 坚果云）的端到端行为与限流细节，当前仅在本机回环 fake server 与注入 client 下验证。

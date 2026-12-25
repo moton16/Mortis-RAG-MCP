@@ -8,7 +8,8 @@
 - `path_prefix` 是库内相对 POSIX 路径前缀，不是库名或绝对路径。用用户给出的真实目录，未知所属库才查 `kb_list`。
 - `tags` 匹配任一标签（OR）；`mtime_after/mtime_before` 接受 epoch 秒或 ISO 8601 字符串，过滤的是修改时间，不是事件发生时间。
 - `exact_terms` 不区分大小写、全部须匹配（AND），最多 8 项、每项 100 字符。适用于查询词被语义泛化的专名；不必把整段问题拆成硬包含词。
-- frontmatter `aliases` 支持简称召回；原生 `.md/.markdown/.txt` 都可搜。只在需要已知文件清单时用 `kb_list_files`，不是查询前必做。
+- frontmatter `aliases` 与可选 `_glossary.md` 支持跨文件查询期别名展开（非空时顶层返回 `expanded_aliases`）；原生 `.md/.markdown/.txt` 都可搜。只在需要已知文件清单时用 `kb_list_files`，不是查询前必做。
+- 默认（未显式 `path_prefix="_atlas/"` 时）`_atlas/` 线索页分流到顶层 `atlas_hints`，不挤占一手 `chunks`；显式指定 `path_prefix="_atlas/"` 时正常返回在 `chunks` 中。`kb_read` 默认附带紧凑 `nav_hints`（含 `links` 与跨篇/跨章 `semantic_neighbors`）；读 `_atlas/` 时若出现 `layer="atlas"` 或 `stale_warnings`，须回读一手原文核验。
 - 默认去重会合并相同正文；需要比较副本/跨库重复才用 `dedupe=false`。初筛关闭 rerank 是选择，不代表此后精排也应关闭。
 - 长中文非精确命中（唯一 bigram 数 `M>=3`）有 Route C 词法覆盖门槛（`>= ceil(M/2)`）。`[reranker]` 的 `modalities`/`media_policy` 默认 `["text"]` / `"proxy_text"`（可选 `proxy_text|vector_only|caption|placeholder`）；当前 HTTP 协议仅支持文本，声明 `"image"` 会退回 `vector_only` 并记 `rerank_reason="multimodal_transport_unavailable"`。
 

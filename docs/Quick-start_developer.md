@@ -23,6 +23,17 @@ Mortis'RAG MCP 是一个**本地 Markdown 知识库 RAG 服务器**，通过 MCP
 3. **按实际能力降级**：FTS/reranker 等失败可降级，但配置无效、版本不符及媒体不可用应返回可见错误；不承诺所有路径永不报错。
 4. **注释解释"为什么"**：代码里大量注释记录的是"曾经踩过的坑"，删注释等于拆地雷标识。
 
+### 1.0 0.10.0 特性范围（2026-12-24）
+
+建立在 0.9.2 + `[index] sync_enabled` 之上（取代 PR #19）。工具数仍 17，`dependencies = []`，`doc_store.SCHEMA_VERSION = 1`，`REGISTRY_VERSION = 5`，全量基线 `1597 passed, 14 skipped, 3 deselected`。改动面与不变量见 `PROJECT_GUIDE.md` 「0.10.0 增量」与 4.13。动手前注意：
+
+- **新模块边界**：`_fs_utils.py` / `_indexer/atlas.py` / `_indexer/sync_codec.py` / `webdav.py` 是纯标准库叶子，不要让它们反向 import `config/doc_store/indexer/server`。
+- **派生层不进指纹**：`links/` 索引、`sync/` 状态、`[navigation]` / `[sync]` / `[atlas]` 不得参与 chunk id、缓存 meta 或 embedding 指纹；`AppConfig` 尾部字段顺序 `request_control, navigation, sync, atlas` 只追加不插入。
+- **跨设备身份**：同步的向量空间只认 `embedding_capabilities.portable_vector_fingerprint`（排除 endpoint / 凭据）与 `chunks_fingerprint`，不要用本机 `profile.fingerprint` 做跨机判据。
+- **锁序与网络**：`sync.lock → _sync_lock → _cache_lock`；下载与编解码校验在 `_sync_lock` 之外；读工具不联网（`kb_stats["sync"]` 是零网络只读摘要）。
+- **测试不打真实网络**：WebDAV 相关用例用本机回环 fake server 或注入 `client=`（`remote_sync.status/push/pull/compact` 均接受），不要连真实网盘。
+- **Stage 5 推迟**：PDF/Office `doc_store` virtual 文本层跨设备同步本版本不做；virtual chunk 在 push 侧计入 `skipped_virtual_sources_count`，pull 侧保留本地。不要在现有管线里顶带实现。
+
 ### 1.1 0.9 候选开发入口（2026-10-08）
 
 以下地图的旧行数/测试计数仅是历史概览，不能用作施工定位。当前统一状态见
@@ -87,7 +98,9 @@ issue #12/#13/#15 条目。动手前注意三条：
 Mortis-RAG-MCP/
 ├── mortis_rag_mcp/          # 包本体（~25260 行 / 42 个 .py，v0.8.0 模块化拆分架构）
 │   ├── __main__.py          # 入口：python -m mortis_rag_mcp --serve-mcp-stdio
-│   ├── config.py            # 配置加载（956 行）
+│   ├── config.py            # 配置加载（956 行，含 v0.10.0 NavigationConfig / SyncConfig / AtlasConfig）
+│   ├── _fs_utils.py         # v0.10.0 叶子底座：路径归一化、跨平台保留名、跨进程文件锁
+│   ├── webdav.py            # v0.10.0 纯标准库 RFC 4918 WebDAV 客户端
 │   ├── registry.py          # 用户级知识库注册表（384 行）
 │   ├── server.py            # MCP 协议层 + 17 个公开工具路由表与轻量入口
 │   ├── _server/             # 服务端路由与跨库编排私有包
@@ -95,6 +108,11 @@ Mortis-RAG-MCP/
 │   │   └── fanout.py          # 跨库候选聚合、权重计算、去重、rerank、全局/分组分页
 │   ├── indexer.py           # MarkdownIndexer Facade、向后兼容 re-export 与生命周期（1695 行）
 │   ├── _indexer/            # 索引器核心实现私有包
+│   │   ├── links.py         # v0.10.0 LinksIndex：派生链接导航索引 + 跨篇语义近邻
+│   │   ├── aliases.py       # v0.10.0 AliasResolver：查询期别名展开（aliases + _glossary.md）
+│   │   ├── atlas.py         # v0.10.0 _atlas/ 护栏：前缀匹配、provenance 检查、atlas_hints 分流
+│   │   ├── sync_codec.py    # v0.10.0 WebDAV 同步二进制编解码 + head.json 清单
+│   │   ├── remote_sync.py   # v0.10.0 status/push/pull/compact 编排（Base + Append-only Delta）
 │   │   ├── models.py        # Chunk、SearchFilter 数据模型与纯去重逻辑
 │   │   ├── cache_codec.py   # _CacheCodec、_VectorsCodec 二进制编解码持久化
 │   │   ├── chunking.py      # 切块算法、正则与表格保护
@@ -250,6 +268,8 @@ stdin 一行 JSON → handle() → method=="tools/call"
     ├── vault_<key>.vectors.bin     # 向量缓存（float32 + zlib）
     ├── vault_<key>.failed.json     # 失败文件名单（原子写）
     ├── fts/vault_<key>.fts.sqlite  # FTS5 索引
+    ├── links/vault_<key>.links.sqlite  # v0.10.0 派生链接导航索引（可重建）
+    ├── sync/vault_<key>.sync.json  # v0.10.0 WebDAV 同步本地状态（同目录还有 .sync_baseline.json / .sync.lock）
     └── vec/vault_<key>.vec.sqlite  # sqlite_vec 后端（可选）
 ```
 

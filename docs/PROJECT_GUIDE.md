@@ -6,7 +6,9 @@
 
 ## 在这里，你才需要详细描述每次commit的代码逻辑、技术框架的更改，请标明提交commit人员的GitHub账户名，如果是agent执行的，请一并标出是什么agent处理的。如editor:moton16,codex.
 
-> **版本**：对应 v0.9.2（2026-10-12，补丁）。v0.9.2 变更：付费/外部请求「每次调用恰好一个物理 POST、零自动重发、不跟随 3xx」；未知结果改为按组件占用 hold 受影响的后台批次（新增续算表与 `kb_request_control` 处置出口），不再按 profile 整体暂停；`kb_rebuild` 付费路径需 `confirm_cost`；`--doctor` 门禁与付费探活两处阻断项修复；文本 input 模态显式声明与 embedding 失败隔离（issue #17）；后续追加 `[index] sync_enabled=false` 只读模式、重排媒体策略与原子链接替换（#18）、CJK bigram 覆盖门槛/同 namespace 兄弟缓存复用/本机离线快速熔断（#21）、FTS WAL + 损坏自愈与单文件故障隔离（#22）及 #17 剩余 A1/A2/A4。
+> **版本**：对应 v0.10.0（2026-12-24）。v0.10.0 建立在 v0.9.2 + `[index] sync_enabled` 之上（取代 PR #19），新增 Stage 1–4：显式链接索引与跨篇语义近邻（`kb_read.nav_hints`）、查询期别名展开（`expanded_aliases`）、`_atlas/` 线索页护栏（`atlas_hints`）、通用 RFC 4918 WebDAV `.md/.markdown/.txt` 跨设备索引同步（`--sync`）。**Stage 5（PDF/Office 等 `doc_store` virtual 文本层跨设备同步）明确推迟**。详见「0.10.0 增量」与第四节新增模块。
+>
+> **前一版本**：对应 v0.9.2（2026-10-12，补丁）。v0.9.2 变更：付费/外部请求「每次调用恰好一个物理 POST、零自动重发、不跟随 3xx」；未知结果改为按组件占用 hold 受影响的后台批次（新增续算表与 `kb_request_control` 处置出口），不再按 profile 整体暂停；`kb_rebuild` 付费路径需 `confirm_cost`；`--doctor` 门禁与付费探活两处阻断项修复；文本 input 模态显式声明与 embedding 失败隔离（issue #17）；后续追加 `[index] sync_enabled=false` 只读模式、重排媒体策略与原子链接替换（#18）、CJK bigram 覆盖门槛/同 namespace 兄弟缓存复用/本机离线快速熔断（#21）、FTS WAL + 损坏自愈与单文件故障隔离（#22）及 #17 剩余 A1/A2/A4。
 >
 > **上一里程碑**：v0.9.1（2026-10-10）。零成本回环端点不受付费闸门管辖（补齐媒体 route）、`prepared` 意图落账补位与租约回收 + `kb_stats.paid_route_blocked`、检索可见性过滤与 `.vaultignore` 匹配器缓存、`kb_rebuild` 单轮全量 + FTS 单事务回填、读路径不再抢跑全量同步。
 >
@@ -44,6 +46,27 @@
 不按模型品牌或同维向量推定。导入 `index_state/next_action`、unknown 请求台账、取消重试
 checkpoint 边界、旧切块兼容与存档续页均保留在对应参考。宿主图片展示与具体外部端点质量
 仍需单独验证，配套 Skill 更新本身不是这些验证。
+
+## 0.10.0 增量：图谱导航、查询别名、`_atlas/` 护栏与 WebDAV 跨设备索引同步（2026-12-24）
+
+特性版本，工具数不变（仍 17 个，仅 `kb_read` 新增可选参数 `include_nav`），`dependencies = []` 不变，`doc_store.SCHEMA_VERSION = 1` 不变，`REGISTRY_VERSION` 4 → **5**。`AppConfig` 尾部字段顺序固定为 `... request_control, navigation, sync, atlas`（只追加、不插入，不影响既有位置参数）。
+
+1. **Stage 1 共享底座**：新增叶子模块 `_fs_utils.py`（仅依赖标准库，禁止反向 import `config/doc_store/indexer/server`）：`normalize_source_nfc`（POSIX `/` + Unicode NFC，拒绝空串/NUL/UNC/盘符/绝对路径/空段/`.`/`..`）、`is_cross_platform_reserved_segment`（`CON/PRN/AUX/NUL/COM1-9/LPT1-9`，与当前 OS 无关）、`exclusive_file_lock`（跨进程文件锁，超时抛 `FileLockTimeoutError`，创建失败 fail-closed 抛 `FileLockError`）。`doc_store.py` 改为复用该底座（减少重复实现，行为不变）。
+2. **Stage 2 链接导航与语义近邻**：`_indexer/links.py` 维护每库派生链接索引 `LinksIndex`（sidecar SQLite，沿用 `fts.py` 模式：WAL + `synchronous=NORMAL` + `user_version=1`，损坏自愈并清 `-wal/-shm`），表 `links(src_source, src_line, raw_target, target_anchor, link_kind, resolved_target, context_snippet)`；纯派生、可完全从磁盘 `.md/.markdown` 重建，**不进 `doc_store`、不进 snapshot v2、不改 `Chunk.metadata` / `chunks.bin`**。`kb_read` 非空响应默认附带受 `nav_max_bytes` 预算保护的 `nav_hints`（出链/反链限额 + `semantic_neighbors` 跨篇/跨章向量近邻，只读、`semantic_min_score` 过滤），传 `include_nav=false` 或 `[navigation] enabled=false` 关闭；`kb_stats` 追加 `links_stats`（`broken_summary`，只统计可见来源）与 `links_error`。`_indexer/aliases.py`：`frontmatter aliases` + 可选 `[navigation].glossary_filename`（默认 `_glossary.md`）的纯内存惰性 `AliasResolver`，查询期展开（`alias_max_expansions` 封顶），豁免/`rag:false`/`.vaultignore` 笔记的别名不进入全局展开；展开结果经 `search_dispatch._search_single_vault` 以顶层 `expanded_aliases` 返回，紧凑预算裁剪时先裁 `atlas_hints` 再裁 `expanded_aliases`，绝不牺牲一手 `chunks`。
+3. **Stage 4 `_atlas/` 护栏**：`_indexer/atlas.py`（纯标准库）：`is_atlas_source`（POSIX+NFC 目录前缀匹配）、`inspect_atlas_provenance`（frontmatter `sources` / `updated_at` 过期检查，对豁免/忽略/隐藏来源严格脱敏、绝不泄露路径）、`partition_atlas_chunks`（把 `_atlas/` chunk 从主结果分流为紧凑 `atlas_hints`，保护默认 rerank（含负 logit）与 `compact=True` 4-key 合同）。`AtlasConfig(enabled, prefixes=("_atlas/",), max_hints=3)` 经 `search.py` / `fanout.py` / `server.py` 接线：显式 `path_prefix="_atlas/"` 时正常返回在 `chunks` 中；`kb_read` 读取 `_atlas/` 时带 `layer="atlas"`、`source_notice`（二手整理线索提示）与可能的 `stale_warnings`。跨库 fan-out 在 `_server/fanout.py` 合并 `atlas_hints` 并保持 `expanded_aliases` 去重。
+4. **Stage 3 通用 WebDAV 跨设备索引同步**（仅 `.md/.markdown/.txt` 的 chunks 与 float16 向量）：
+   * `webdav.py`：纯标准库 RFC 4918 客户端（Nextcloud / Synology / Alist / 坚果云 / `mod_dav` / Caddy 等，不写死厂商）：复用 `providers._NO_REDIRECT_OPENER`（不跟随 3xx，避免 `Authorization` Basic 泄漏）；默认强制 `https://`（`allow_insecure_http=true` 才放行）并拒绝 URL 内嵌 `user:pass@`；`Retry-After`（秒或 HTTP-date）+ 指数退避 + 抖动，且严格受 `idempotent=True` 约束（可变 `PUT head.json` 绝不盲重试）；机会性 `ETag` / `If-Match`（保留 weak ETag），412 映射 `WebDavPreconditionFailed`；流式上传/下载带硬字节上限与 SHA-256，原子 tmp 替换。
+   * `_indexer/sync_codec.py`（纯标准库）：显式 magic + 版本字节的二进制格式 `VMSCB` v1（zlib 基线 chunks，不含向量，有界解压）、`VMSCF` v1（原始 IEEE 754 `float16` 向量，**不** zlib，严格有限性/溢出/零范数校验，可选 `.partNNN` 定长分片）、`VMSCD` v1（zlib 追加式 delta：chunks + float16 向量 + 删除 + 来源签名）；`HeadManifest`（`head.json`，上限 1 MiB，`SYNC_FORMAT = "mortis-rag-webdav-sync"` / `SYNC_FORMAT_VERSION = 1`）带严格 schema 与工件路径校验；跨 OS 安全 `source` 校验（保留名、非法字符、casefold 冲突）。
+   * `_indexer/remote_sync.py`：`Base + Append-only Delta` 编排器（`status` / `push` / `pull` / `compact`）。远端布局 `<base_dir>/<remote_id>/head.json` + `epochs/<epoch_id>/{base_chunks.bin, base_vectors.f16[.partNNN], deltas/delta_<seq>_*.bin}`。锁序：`exclusive_file_lock(sync.lock)` → `owner._sync_lock` → `owner._cache_lock`；所有网络下载与 codec 校验都在 `owner._sync_lock` **之外**（Phase A 无锁下载 → Phase B 原子换代），并发 `kb_search` 不会被网络拖住。`publisher` 线性 fast-forward push：`REMOTE_DIVERGED`（远端 epoch/seq 领先→先 pull）、`WRITER_LEASE_ACTIVE`（他机软租约 `_WRITER_LEASE_SECONDS = 900`，需 `--takeover`）、`CONFIG_DRIFT`（指纹不一致→需 `compact --apply` 开新 epoch）；`consumer` 的 `local_dirty_sources` 受保护，远端旧文不覆盖本地未同步编辑；旧 epoch 有 `_EPOCH_GRACE_SECONDS = 7 天` 宽限。virtual `doc_store` chunk 被干净跳过并计入 `skipped_virtual_sources_count`；与 `kb_import` / `snapshot.py` 物理隔离（私有 WebDAV consumer 信任自己服务器上的文本）。
+   * `embedding_capabilities.portable_vector_spec` / **`portable_vector_fingerprint(profile)`**：跨设备向量空间身份（`model`/`model_revision`/`effective_dim`/`request_dim`/`dimensions_protocol`/`query_template`/`document_template`/`preprocess_version`/`normalization`/`modalities`/`alignment_space_id` 的规范 JSON 的 SHA-256），**明确排除** `endpoint` / `endpoint_revision` / `evidence_reference` / 凭据 / 适配器主机细节，使强机（本地 GPU）与弱机（云 API）用同模型/合约时共享一个身份；另与 `chunks_fingerprint`（`_chunks_meta()` 去掉 `key`）共同构成 `CONFIG_DRIFT` 判据。
+   * `registry.py`：`REGISTRY_VERSION = 5`，`VaultEntry.remote_id`（可选，老 toml 无该键→`""`，脏值安全回退），`validate_remote_id` 白名单 `^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$` 且拒绝 `..`/尾部 `.`/跨平台保留名，`VaultRegistry.set_remote_id`。
+   * `server.py`：`--sync {bind,unbind,status,pull,push,compact}`、`--remote-id`、`--takeover`（仅 push/compact），`--apply` 现仅允许配 `--migrate-ingest` / `--request-control` / `--sync compact`；`--sync` 与其它管理 action 互斥；`--sync status` 可不带 `--vault`（列出全部已绑定库）。`kb_stats["sync"]` = `remote_sync.read_sync_summary`（**只读、零网络 IO**，异常回退 `{enabled:false, bound:false}`）。`_startup_index_all`：`sync.enabled and role==consumer and auto_pull_on_start` 且库已绑定时，**在启动 watcher / 本地对账之前** `pull`（失败静默继续本地同步）；consumer 启用同步时不挂 `_ingest_hook`（不自动摄取）。
+   * `doctor.check_sync`：只读、不联网、不回显凭据，检查 `cache.placement=vault` 冲突（error）、明文 `http://` 且未 `allow_insecure_http`（error）、`password_plaintext_warning`（warning）与已绑定库 `sync_state` 中的 `config_drift`（warning）；`render_md` 新增「WebDAV 跨设备同步」段。
+   * `SyncConfig` 全部键、范围与默认见第七节 `[sync]`。`password_plaintext_warning` 由 `load_config` 在「字面非空密码且不含 `${`」时置位，且 `password` 字段 `repr=False`。
+5. **推迟项（Stage 5）**：PDF/Office 等 `doc_store` virtual 文本层的跨设备同步**本版本不做**（virtual 来源在 push 侧计入 `skipped_virtual_sources_count`，pull 侧保留本地 virtual chunk）；该项需单独设计 revision/epoch 语义，不得与现有同步管线混改。
+6. **缓存拓扑新增**（详见第八节）：`<cache>/<namespace>/links/vault_<key>.links.sqlite`（链接索引）与 `<cache>/<namespace>/sync/`（`vault_<key>.sync.json` 状态、`vault_<key>.sync_baseline.json` 基线、跨进程 `sync.lock`）。`placement="vault"` 下同样位于 `<vault>/.mcp_cache/<namespace>/...`，但与同步冲突（`--doctor` 报 error）。`[index] sync_enabled=false` 时链接索引不会在没有既有 sidecar 时从磁盘 backfill。以上派生层、同步状态、`NavigationConfig` / `SyncConfig` / `AtlasConfig` **绝不进入** chunk id / 缓存 meta / embedding 指纹，改这些键不触发重嵌。
+
+**验证基线**：全量 `1597 passed, 14 skipped, 3 deselected`（较 v0.9.2 基线 `1467 passed` 净增 130 条，分布在 `test_shared_foundation.py` / `test_links_navigation.py` / `test_semantic_neighbors.py` / `test_query_alias_expansion.py` / `test_webdav_client.py` / `test_sync_codec.py` / `test_portable_fingerprint_and_registry.py` / `test_remote_sync_e2e.py` / `test_atlas_unit.py` / `test_atlas_guardrails.py`）。
 
 ## 0.9.2 增量：付费请求审计与计费安全（2026-10-12）
 
@@ -281,7 +304,7 @@ embedding（static 哈希 / 外部 API，按文件并发）     ←—— 向量
 
 ### 4.2 `registry.py`（约 384 行）—— 用户级知识库注册表
 
-**职责**：管理"哪些文件夹是知识库"。持久化为 `~/.vault_mcp/vaults.toml`（`REGISTRY_VERSION = 3`）。
+**职责**：管理"哪些文件夹是知识库"。持久化为 `~/.vault_mcp/vaults.toml`（`REGISTRY_VERSION = 5`：v4 加 `description`，v5 加可选 `remote_id`）。
 
 * `VaultEntry`：`path`（注册时解析出的绝对路径）、`name`（显示名）、`registered_at`、`weight`（0.5.0 新增，跨库检索分数放大系数，`(0, 100]`，默认 1.0）、`solo`（0.6.0 新增，独立库标志：True 时该库不参与跨库 fan-out，仅显式指定 vault_path 时被检索；默认 False）。
 * `set_solo(path, solo)`：0.6.0 新增，切换单库 solo 标志（照 `set_weight` 模式：load→改→save，未注册抛 ValueError）。`kb_init_solo` 的"已注册库原地转 solo"就是它。
@@ -564,6 +587,20 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
 * 维护边界：`[doc_store] max_size_mb` 超额时拒绝新提交并提示显式维护，**绝不隐式删除计费资产**；普通清缓存与 `kb_rebuild` 都不触碰文档库，只有显式 purge 授权才清理。
 * 与旧镜像的关系：`storage="legacy"` 时仍读库内 `.mortis-parsed/` 镜像；不自动迁移、不自动删除旧镜像，新旧 writer 不得同时摄取同库。
 
+### 4.13 v0.10.0 新增模块地图（图谱导航 / 别名 / `_atlas/` / WebDAV 同步）
+
+|模块|职责|约束|
+|-|-|-|
+|`_fs_utils.py`|`normalize_source_nfc`、`is_cross_platform_reserved_segment`、`exclusive_file_lock`（`FileLockError` / `FileLockTimeoutError`）|叶子模块，仅标准库；不得 import `config/doc_store/indexer/server`|
+|`_indexer/links.py`|`LinksIndex` 派生链接索引 + 只读跨篇语义近邻查询|sidecar SQLite，纯派生可重建，不进 `doc_store` / snapshot v2 / `Chunk.metadata`|
+|`_indexer/aliases.py`|`AliasResolver`：frontmatter `aliases` + `_glossary.md`|纯内存惰性缓存；sync/撤销/`invalidate_navigation_derived()`/词表与可见性变化时失效|
+|`_indexer/atlas.py`|`is_atlas_source` / `inspect_atlas_provenance` / `partition_atlas_chunks`|纯标准库；豁免/忽略/隐藏来源严格脱敏，不泄露路径|
+|`webdav.py`|RFC 4918 客户端 `WebDavClient`（`WebDavError` / `WebDavNotFound` / `WebDavPreconditionFailed`）|纯标准库；复用 `providers._NO_REDIRECT_OPENER`；不跟随 3xx|
+|`_indexer/sync_codec.py`|`VMSCB` / `VMSCF` / `VMSCD` 二进制编解码 + `HeadManifest`|纯标准库；float16 向量不压缩；所有解压/下载有硬字节上限|
+|`_indexer/remote_sync.py`|`status` / `push` / `pull` / `compact` 编排 + `read_sync_summary`|锁序 `sync.lock → _sync_lock → _cache_lock`，网络在 `_sync_lock` 之外|
+
+**接线点**：`config.py`（`NavigationConfig` / `SyncConfig` / `AtlasConfig` / `resolve_sync_password` / `_load_*`）、`registry.py`（v5 `remote_id`）、`embedding_capabilities.py`（`portable_vector_spec` / `portable_vector_fingerprint`）、`indexer.py`（`_links_*`、`invalidate_navigation_derived`、`expand_query_aliases`、`nav_hints_for_read`）、`_indexer/search.py`（`alias_expansions` / `atlas_hints_out`）、`_server/search_dispatch.py` 与 `_server/fanout.py`（`expanded_aliases` / `atlas_hints` 预算裁剪与跨库合并）、`server.py`（`kb_read.include_nav`、`kb_stats` 的 `links_stats` / `sync`、`--sync` CLI）、`doctor.py`（`check_sync`）。这些模块全部零第三方依赖（`dependencies = []`）。
+
 ---
 
 ## 五、核心流程
@@ -764,6 +801,54 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
 * **模块级兜底**：`request_lifecycle._DEFAULT_MODE` 故意保持 `legacy_profile`，用于「未装配 provider」的 fail-closed（直接拒发 `PAID_REQUEST_CONTROL_UNAVAILABLE`）。产品默认是按实例装配的 `mode=bounded_resume`——不要为了「和配置默认对齐」去改这个常量。
 * **暂停来源**：`paused_profiles`（配置）∪ 控制库里明确 `revoked` 的 profile。`resume_route` 只能清 DB 侧；命中配置清单时它**不写库**并返回 `ROUTE_PAUSED_BY_CONFIG`。
 
+### `[navigation]`（v0.10.0）
+
+纯检索增强，绝不进入缓存 meta / embedding 指纹（`NavigationConfig`，`AppConfig.navigation`）。
+
+|键|默认|范围/说明|
+|-|-|-|
+|`enabled`|`true`|总开关；`false` 时 `kb_read` 不附带 `nav_hints`、不做查询期别名展开|
+|`links_enabled`|`true`|是否维护派生链接索引（`LinksIndex`）|
+|`nav_max_bytes`|`600`|`nav_hints` 字节预算，[128, 16384]|
+|`max_outlinks` / `max_backlinks`|`5` / `5`|[0, 50]|
+|`semantic_neighbors`|`3`|跨篇/跨章向量近邻条数，[0, 20]，0 = 关闭|
+|`semantic_min_score`|`0.55`|近邻最低余弦，有限数 [-1.0, 1.0]|
+|`alias_expansion_enabled`|`true`|查询期别名展开开关|
+|`alias_max_expansions`|`5`|[0, 20]|
+|`glossary_filename`|`"_glossary.md"`|库内安全相对路径（拒绝绝对路径 / `..` / NUL）|
+
+### `[atlas]`（v0.10.0）
+
+`AtlasConfig`（`AppConfig.atlas`），绝不进入缓存 / embedding 指纹。
+
+|键|默认|范围/说明|
+|-|-|-|
+|`enabled`|`true`|`false` 时 `_atlas/` 按普通目录处理|
+|`prefixes`|`["_atlas/"]`|库内相对目录前缀数组（非空；归一化为 POSIX、以 `/` 结尾，拒绝 `..`/NUL；字符串会被当作单元素数组）|
+|`max_hints`|`3`|单次检索 `atlas_hints` 上限，[0, 20]|
+
+### `[sync]`（v0.10.0，WebDAV 跨设备索引同步）
+
+`SyncConfig`（`AppConfig.sync`），绝不进入缓存 / embedding 指纹。字符串键经 `${ENV}` 插值；`password` 字段 `repr=False`。
+
+|键|默认|范围/说明|
+|-|-|-|
+|`enabled`|`false`|总开关（`[index] sync_enabled` 是另一件事：本机自动扫描开关）|
+|`role`|`"consumer"`|`publisher` \| `consumer`；`push` / `compact` 要求 `publisher`|
+|`webdav_url`|`""`|RFC 4918 服务根地址；默认必须 `https://`，不得内嵌 `user:pass@`|
+|`username` / `password` / `password_file`|`""`|`password` 非空优先，否则读 `password_file`（去尾换行）；字面非空且不含 `${` 的 `password` 置 `password_plaintext_warning`|
+|`allow_insecure_http`|`false`|仅本机/内网测试|
+|`base_dir`|`"/mortis-rag-sync"`|服务端同步根目录|
+|`timeout`|`30.0`|(0, 300]|
+|`max_retries` / `retry_backoff`|`3` / `1.0`|[0, 10] / (0, 60]；仅幂等请求重试|
+|`part_size_mb`|`16`|float16 向量分片，[1, 512]|
+|`auto_pull_on_start`|`true`|consumer 启动先拉后对账|
+|`compact_warn_deltas` / `compact_warn_ratio`|`30` / `0.3`|任一达到则 `compact_recommended=true`；deltas [1, 10000]，ratio 正有限数|
+|`max_delta_bytes` / `max_base_bytes`|`256 MiB` / `1 GiB`|解压后上限，[1024, 4 GiB] / [1024, 8 GiB]|
+|`password_plaintext_warning`|（派生）|由 `load_config` 置位，非用户键|
+
+`config/app.toml.example` 以注释形式给出这三节，示例覆盖 Nextcloud / Synology / Alist / 坚果云，不绑定厂商；`password = "${MORTIS_WEBDAV_PASSWORD}"`。
+
 **配置生效语义**：改任何键都不需要重启之外的干预——文本层/向量层 meta 不匹配会自动失效对应层（见 4.5.3）。缓存键未变但语义变了（比如改了切块代码忘了 bump chunker）是唯一危险场景，开发时务必遵守「改切块必 bump 代际」。
 
 ---
@@ -786,6 +871,12 @@ query 为空 → 直接返回（过滤+分页后）的 chunk 列表
     │   └── vault_<key>.<model8>.<dim>.vec.sqlite  # 向量层（sqlite_vec 后端）
     ├── fts/
     │   └── vault_<key>.fts.sqlite          # FTS5 trigram 全文索引
+    ├── links/                              # v0.10.0 派生链接导航索引（可从磁盘 .md 完全重建，不进 doc_store / snapshot）
+    │   └── vault_<key>.links.sqlite        # outlinks/backlinks/断链（WAL，user_version=1）
+    ├── sync/                               # v0.10.0 WebDAV 同步本地状态（仅已绑定库产生）
+    │   ├── vault_<key>.sync.json           # epoch/seq/writer_id/脱污源/config_drift/最近错误
+    │   ├── vault_<key>.sync_baseline.json  # 上次同步基线（source → sig + chunk ids）
+    │   └── vault_<key>.sync.lock           # 跨进程文件锁（锁序最外层）
     └── vault_<key>.failed.json             # 失败文件名单（可观测性）
 
 <vault>/.mcp_cache/                 # placement=vault 时的缓存根（同样按 namespace 分层）
@@ -1017,6 +1108,7 @@ python -m pytest -q -o addopts= -m real_carrier
 |0.9.0|2026-10-09|文本模板与 estimated_tokens/legacy_chars 双模式、virtual 文档库（`doc_store`）成为默认解析事实落点、`kb_read_media` 与跨模态检索、请求意图记录与 `retry`/`index_state`；**音频转录与 ffmpeg 转码链路物理移除（Breaking）**|
 |0.9.1|2026-10-10|（补丁）零成本回环端点不受付费闸门管辖（补齐媒体 route）、`prepared` 意图落账补位与租约回收 + `kb_stats.paid_route_blocked`、可见性过滤与 `.vaultignore` 匹配器缓存、`kb_rebuild` 单轮全量 + FTS 单事务回填、读路径不再抢跑全量同步|
 |0.9.2|2026-10-12|（补丁）付费/外部请求一次调用恰好一个物理 POST 且不跟随 3xx、未知结果按组件占用 hold（续算表 + `kb_request_control` 处置出口，不再冻结整个 profile）、付费面只读路径不落 DDL、`--doctor` 门禁与付费探活修复、`sync_enabled` 只读模式、#17 模态声明/失败隔离/A1-A2-A4、#18 重排媒体策略/原子链接/错误细分、#21 CJK 覆盖门槛/兄弟缓存只读复用/离线熔断、#22 FTS WAL 自愈与单文件故障隔离|
+|0.10.0|2026-12-24|（特性）建立在 0.9.2 + `[index] sync_enabled` 之上（取代 PR #19）：显式链接索引 + 跨篇语义近邻（`kb_read.nav_hints`）、查询期别名展开（`expanded_aliases`）、`_atlas/` 护栏（`atlas_hints`）、通用 RFC 4918 WebDAV `.md/.txt` 跨设备索引同步（`--sync`，Base + Append-only Delta，`REGISTRY_VERSION = 5`，`portable_vector_fingerprint`）；**Stage 5（PDF/Office `doc_store` 文本层跨设备同步）推迟**|
 
 ### 14.3 关键不变量（改代码前请自查）
 
@@ -1029,6 +1121,10 @@ python -m pytest -q -o addopts= -m real_carrier
 7. stdout 只准输出 JSON-RPC（日志走 stderr）。
 8. 文档库（`doc_store.py`）持有的是**解析事实**，不是可重建的派生索引——普通清缓存 / `kb_rebuild` 不得删除它，revision 与 epoch 不得降级，只有显式 purge 授权才清理。
 9. 媒体能力（modality / alignment / MIME / 限额 / 证据引用）只由显式 `media_*` 配置声明决定：不按 model 名推线协议，不按同维向量推跨模态对齐。
+10. **v0.10.0 工具与依赖基线**：`pyproject.toml` `dependencies = []`；工具数恒为 17（`kb_read` 仅新增可选 `include_nav`）；`doc_store.SCHEMA_VERSION = 1` 不动；`REGISTRY_VERSION = 5`；`AppConfig` 尾部字段顺序 `request_control, navigation, sync, atlas` 只追加不插入。
+11. **派生/同步层不进指纹**：`links/` 索引、`sync/` 状态、`NavigationConfig` / `SyncConfig` / `AtlasConfig` 绝不参与 chunk id、缓存 meta 或 embedding 指纹；跨设备向量身份只用 `portable_vector_fingerprint`（排除 endpoint/凭据）。
+12. **同步锁序与网络边界**：`sync.lock → _sync_lock → _cache_lock` 不可反转；网络 IO 和 codec 校验一律在 `_sync_lock` 之外；读工具（`kb_stats` / `kb_read` / `kb_search`）永不为同步联网；`WebDavClient` 不跟随 3xx，可变 `PUT head.json` 不盲重试。
+13. **验收基线**：全量 `1597 passed, 14 skipped, 3 deselected`（v0.10.0）。
 
 ---
 

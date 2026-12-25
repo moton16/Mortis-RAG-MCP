@@ -228,3 +228,61 @@ files = 2
 # 历史日志最长保留天数（默认 7 天，过期惰性自动清理）
 retention_days = 7
 
+
+# ── v0.10.0 图谱导航与查询别名（默认全部开启；纯检索增强，不改缓存、不触发重嵌）──────
+# 取消注释并按需调整；省略整节即使用下列默认值。
+# [navigation]
+# enabled = true                    # 总开关：false 时不附带 nav_hints，也不做查询期别名展开
+# links_enabled = true              # 派生显式链接索引（wikilink / markdown 链接 → 出链、反链、断链统计）
+# nav_max_bytes = 600               # kb_read 附带的 nav_hints 字节上限，范围 128 ~ 16384
+# max_outlinks = 5                  # nav_hints 中最多列出的出链数，范围 0 ~ 50
+# max_backlinks = 5                 # nav_hints 中最多列出的反链数，范围 0 ~ 50
+# semantic_neighbors = 3            # 跨篇/跨章向量近邻条数，0 = 关闭，范围 0 ~ 20
+# semantic_min_score = 0.55         # 近邻最低余弦相似度，范围 -1.0 ~ 1.0
+# alias_expansion_enabled = true    # 查询期展开 frontmatter aliases 与 glossary 文件中的别名
+# alias_max_expansions = 5          # 单次查询最多展开的别名数，范围 0 ~ 20
+# glossary_filename = "_glossary.md"  # 库根目录下的可选别名词表文件名（安全相对路径）
+
+# ── v0.10.0 _atlas/ 线索页护栏（默认开启）──────────────────────────────────────────────
+# _atlas/ 是用户/AI 沉淀的二手整理线索页：检索时分流到顶层 atlas_hints，不挤占一手 chunks；
+# 读取时带 layer="atlas"、二手提示与（来源过期/已豁免时的）stale_warnings。
+# [atlas]
+# enabled = true
+# prefixes = ["_atlas/"]            # 视为线索页的库内相对目录前缀（POSIX，非空，不允许 ..）
+# max_hints = 3                     # 单次检索最多返回的 atlas_hints 条数，范围 0 ~ 20
+
+# ── v0.10.0 通用 WebDAV 跨设备索引同步（默认关闭）─────────────────────────────────────
+# 面向任意符合 RFC 4918 的 WebDAV 服务（Nextcloud / Synology WebDAV Server / Alist /
+# 坚果云 / Apache·Nginx mod_dav / Caddy 等），不绑定具体厂商。
+# 只同步 .md/.markdown/.txt 的 chunks 与 float16 向量；源文件本身不上传。
+# PDF/Office 等 virtual 文档暂不参与（跨设备文本层同步属后续版本）。
+# 常用 CLI：python -m mortis_rag_mcp --sync bind --vault "<库绝对路径>" --remote-id my-notes
+#           python -m mortis_rag_mcp --sync status [--vault "<库绝对路径>"]
+#           python -m mortis_rag_mcp --sync {pull|push|compact} --vault "<库绝对路径>"
+#           push / compact 需 role = "publisher"；compact 默认 dry-run，加 --apply 才执行。
+# [sync]
+# enabled = false
+# role = "consumer"                 # "publisher"（可 push / compact）或 "consumer"（只拉取，默认）
+# # 服务端 WebDAV 根地址，下面都是示例，按你的服务填写（默认必须 https://）：
+# #   Nextcloud ：https://cloud.example.com/remote.php/dav/files/<用户名>/
+# #   Synology  ：https://nas.example.com:5006/
+# #   Alist     ：https://alist.example.com/dav/
+# #   坚果云    ：https://dav.jianguoyun.com/dav/
+# webdav_url = "https://webdav.example.com/dav/"
+# username = "your-user"
+# # 凭据绝不要写明文：用环境变量占位符，或用 password_file 指向仅自己可读的文件。
+# password = "${MORTIS_WEBDAV_PASSWORD}"
+# # password_file = "~/.mortis_rag_mcp/webdav.password"   # 与 password 二选一；password 非空时优先
+# allow_insecure_http = false       # 仅限本机/内网测试才改为 true，且不要在公网明文传输凭据
+# base_dir = "/mortis-rag-sync"     # 服务端上的同步目录（相对 WebDAV 根）
+# timeout = 30.0                    # 单次请求超时秒数，范围 (0, 300]
+# max_retries = 3                   # 幂等请求最大重试次数，范围 0 ~ 10
+# retry_backoff = 1.0               # 重试退避基数秒，范围 (0, 60]
+# part_size_mb = 16                 # 大文件分片大小 MiB，范围 1 ~ 512
+# auto_pull_on_start = true         # consumer 启动时对已绑定库先拉取再本地对账
+# compact_warn_deltas = 30          # 增量文件数达到该值时 status 提示需要 compact
+# compact_warn_ratio = 0.3          # 增量体积占基线比例达到该值时提示 compact（正数）
+# max_delta_bytes = 268435456       # 单个增量解压后字节上限（256 MiB），范围 1024 ~ 4 GiB
+# max_base_bytes = 1073741824       # 基线解压后字节上限（1 GiB），范围 1024 ~ 8 GiB
+# 注意：启用同步时 [cache] placement 必须为 "home"（默认值）；"vault" 会被 --doctor 判为冲突。
+# 本机与远端的向量/切块配置须一致（同模型、同模板、同切块），否则报 CONFIG_DRIFT 而不改本地索引。
