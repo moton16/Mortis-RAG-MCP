@@ -308,6 +308,7 @@ def _tool_definitions() -> list[dict[str, Any]]:
                 "start_line": {"type": "integer", "minimum": 1},
                 "end_line": {"type": "integer", "minimum": 1},
                 "start_char": {"type": "integer", "minimum": 0, "default": 0, "description": "可选，start_line 内 0-based Unicode 字符起始偏移量（默认 0），仅在显式指定 start_line 时有效，用于单行超过 read_max_chars 时的续读"},
+                "include_nav": {"type": "boolean", "default": True, "description": "可选，是否附带受预算保护的紧凑路标导航 nav_hints（出链/反链与跨篇向量近邻，非空时才返回）"},
                 "vault_path": {"type": "string", "description": vault_path_hint},
             }},
         },
@@ -507,12 +508,31 @@ class VaultMcpServer:
     def _startup_index_all(self) -> None:
         # One thread walks every registered vault sequentially: N vaults must
         # not fire N concurrent embedding storms at the external API.
+        sync_cfg = getattr(self.config, "sync", None)
+        consumer_auto_pull = bool(
+            sync_cfg is not None
+            and sync_cfg.enabled
+            and sync_cfg.role == "consumer"
+            and sync_cfg.auto_pull_on_start
+        )
         for entry in self.registry.load():
             if not Path(entry.path).is_dir():
                 continue
             try:
-                indexer = self._indexer_for({"vault_path": entry.path})
-                indexer.sync()
+                if consumer_auto_pull and getattr(entry, "remote_id", ""):
+                    # Pull BEFORE starting watcher/local reconcile to avoid startup race.
+                    indexer = self._indexer_for({"vault_path": entry.path}, autostart=False)
+                    try:
+                        from ._indexer import remote_sync
+                        remote_sync.pull(indexer, remote_id=entry.remote_id)
+                    except Exception:
+                        pass
+                    indexer.sync()
+                    if self.config.sync_enabled:
+                        indexer.start_watching(skip_initial_sync=True)
+                else:
+                    indexer = self._indexer_for({"vault_path": entry.path})
+                    indexer.sync()
             except Exception:
                 continue
 
@@ -670,7 +690,12 @@ class VaultMcpServer:
                 indexer = MarkdownIndexer(vault_path, self.config)
                 # C58d: start_watching 之前挂 hook，仅 effective=enabled && auto_watch 时挂
                 # 惰性获取 manager，不在定义闭包时构造 manager，不默认创建 .mortis-parsed
-                if self.config.ingest.enabled and self.config.ingest.auto_watch:
+                is_sync_consumer = bool(
+                    getattr(self.config, "sync", None) is not None
+                    and self.config.sync.enabled
+                    and self.config.sync.role == "consumer"
+                )
+                if self.config.ingest.enabled and self.config.ingest.auto_watch and not is_sync_consumer:
                     def _ingest_hook() -> Any:
                         mgr = self._ingest_manager_for(key)
                         # 返回 auto_submit 结果供 _ingest_scan_loop 判断是否需要
@@ -1496,6 +1521,12 @@ class VaultMcpServer:
                 fts.close()
             except Exception:
                 pass
+        links = getattr(probe, "_links", None)
+        if links is not None:
+            try:
+                links.close()
+            except Exception:
+                pass
         backend = getattr(probe, "_vector_backend", None)
         closer = getattr(backend, "close", None)
         if callable(closer):
@@ -1534,7 +1565,7 @@ class VaultMcpServer:
         if explicit or len(entries) <= 1:
             target = arguments if explicit else {"vault_path": entries[0].path}
             indexer = self._indexer_for(target)
-            indexer.request_refresh()
+            indexer.request_refresh(for_read=True)
             r_status = indexer.refresh_status()
             entry = self.registry.get(str(indexer.vault_path))
             for c in indexer.all_chunks():
@@ -1658,6 +1689,9 @@ class VaultMcpServer:
         allow_stale = arguments.get("allow_stale", False)
         if not isinstance(allow_stale, bool):
             raise ValueError("allow_stale must be a boolean")
+        include_nav = arguments.get("include_nav", True)
+        if not isinstance(include_nav, bool):
+            raise ValueError("include_nav must be a boolean")
         media_refs_offset = arguments.get("media_refs_offset", 0)
         if isinstance(media_refs_offset, bool) or not isinstance(media_refs_offset, int) or media_refs_offset < 0:
             raise ValueError("media_refs_offset must be an integer >= 0")
@@ -1803,7 +1837,7 @@ class VaultMcpServer:
             expected_revision_id = None
             expected_render_sha256 = None
             indexer = self._indexer_for(arguments)
-            indexer.request_refresh()
+            indexer.request_refresh(for_read=True)
             is_chunk_read = False
             start_line = req_start_line
             end_line = req_end_line
@@ -1812,30 +1846,19 @@ class VaultMcpServer:
             expected_sha256 = None
             chunk_id_hint = None
 
-            # F5b: 双链与短名寻址
+            # F5b: 双链与短名寻址（与 LinksIndex 共享 parse_wikilink_expr）
             # 1. 规范化输入：支持 Obsidian [[笔记名]]、[[笔记名|别名]]、[[笔记名#段落]] 语法
+            from ._indexer.links import parse_wikilink_expr
+
             clean_source = source
             orig_query = source
             if clean_source.startswith("[[") and clean_source.endswith("]]"):
-                inner = clean_source[2:-2].strip()
-                # 管道别名语法：[[Target|Display Label]] -> 目标笔记为 Target
-                if "|" in inner:
-                    inner = inner.partition("|")[0].strip()
-                # 锚点语法：[[Target#Section]] -> 若未显式传 heading，则提取锚点作为 heading
-                # 注意避免误伤笔记文件名本身含有 # 的情形（如 C#教程.md）
-                if "#" in inner:
-                    inner_norm = inner.replace("\\", "/")
-                    target_direct = (indexer.vault_path / inner_norm).resolve()
-                    known_stems = {Path(s).stem.casefold() for s in indexer._chunks.keys()}
-                    if not (target_direct.is_file() or Path(inner_norm).stem.casefold() in known_stems):
-                        note_part, _, head_part = inner.partition("#")
-                        clean_source = note_part.strip()
-                        if heading is None and head_part.strip():
-                            heading = head_part.strip()
-                    else:
-                        clean_source = inner
-                else:
-                    clean_source = inner
+                parsed_target, parsed_anchor = parse_wikilink_expr(
+                    clean_source, indexer._chunks.keys(), indexer.vault_path
+                )
+                clean_source = parsed_target
+                if heading is None and parsed_anchor:
+                    heading = parsed_anchor
 
             norm_clean = clean_source.replace("\\", "/")
 
@@ -1938,6 +1961,44 @@ class VaultMcpServer:
         if is_chunk_read:
             result["chunk_id"] = chunk.id
             result.update(attribution)
+        if include_nav and getattr(getattr(indexer.config, "navigation", None), "enabled", True):
+            nav_fn = getattr(indexer, "nav_hints_for_read", None)
+            if callable(nav_fn):
+                try:
+                    nav_hints = nav_fn(
+                        source=source,
+                        start_line=read_res.effective_start_line,
+                        end_line=read_res.effective_end_line,
+                        chunk_id=chunk.id if is_chunk_read else None,
+                    )
+                    if nav_hints:
+                        result["nav_hints"] = nav_hints
+                except Exception:
+                    pass
+        atlas_cfg = getattr(indexer.config, "atlas", None)
+        if atlas_cfg is None or bool(getattr(atlas_cfg, "enabled", True)):
+            atlas_prefixes = tuple(getattr(atlas_cfg, "prefixes", ("_atlas/",))) if atlas_cfg is not None else ("_atlas/",)
+            from ._indexer.atlas import inspect_atlas_provenance, is_atlas_source
+
+            if is_atlas_source(source, atlas_prefixes):
+                prov_text = read_res.content
+                if (
+                    read_res.source_kind == "physical"
+                    and (read_res.effective_start_line not in (None, 1) or read_res.truncated)
+                ):
+                    try:
+                        with indexer._safe_path(source).open("rb") as stream:
+                            prov_text = stream.read(65536).decode("utf-8-sig", errors="ignore")
+                    except Exception:
+                        pass
+                try:
+                    prov = inspect_atlas_provenance(indexer, source, prov_text)
+                    result["layer"] = prov["layer"]
+                    result["source_notice"] = prov["source_notice"]
+                    if prov["stale_warnings"]:
+                        result["stale_warnings"] = prov["stale_warnings"]
+                except Exception:
+                    pass
         return result
 
     def _media_refs_page(self, indexer: MarkdownIndexer, source: str, revision_id: str | None,
@@ -2142,6 +2203,11 @@ class VaultMcpServer:
             "skipped_seen": skipped_seen,
             "skipped_ignored": skipped_ignored,
         }
+        try:
+            from ._indexer import remote_sync
+            stats["sync"] = remote_sync.read_sync_summary(indexer)
+        except Exception:
+            stats["sync"] = {"enabled": False, "bound": False}
         return stats
 
     def _kb_exempt(self, arguments: dict[str, Any]) -> dict[str, Any]:
@@ -2735,6 +2801,76 @@ def request_control_action(*, vault_path: str | Path, action: str, batch_id: str
         control.close()
 
 
+def sync_cli_action(
+    action: str,
+    *,
+    vault_path: str | None = None,
+    remote_id: str | None = None,
+    apply: bool = False,
+    takeover: bool = False,
+    config_path: str | None = None,
+) -> dict[str, Any]:
+    """CLI handler for ``--sync {bind,unbind,status,pull,push,compact}``."""
+    from ._indexer import remote_sync
+
+    cfg = load_config(resolve_config_path(config_path))
+    registry = VaultRegistry()
+    if action == "bind":
+        if not vault_path:
+            raise ValueError("--vault is required for --sync bind")
+        if not remote_id:
+            raise ValueError("--remote-id is required for --sync bind")
+        entry = registry.set_remote_id(vault_path, remote_id)
+        return {
+            "action": "bind",
+            "vault_path": entry.path,
+            "remote_id": entry.remote_id,
+            "vault_placement_warning": bool(cfg.sync.enabled and cfg.cache.placement == "vault"),
+            "plaintext_password_warning": bool(cfg.sync.password_plaintext_warning),
+        }
+    if action == "unbind":
+        if not vault_path:
+            raise ValueError("--vault is required for --sync unbind")
+        entry = registry.set_remote_id(vault_path, "")
+        return {"action": "unbind", "vault_path": entry.path, "remote_id": ""}
+    def _close_cli_indexer(idx: MarkdownIndexer) -> None:
+        VaultMcpServer._close_probe_indexer(idx)
+
+    if action == "status" and not vault_path:
+        items = []
+        for entry in registry.load():
+            if not entry.remote_id:
+                continue
+            if not Path(entry.path).is_dir():
+                items.append({"vault_path": entry.path, "remote_id": entry.remote_id, "error": "vault dir missing"})
+                continue
+            idx = MarkdownIndexer(entry.path, cfg)
+            try:
+                items.append({"vault_path": entry.path, **remote_sync.status(idx, check_remote=bool(cfg.sync.enabled and cfg.sync.webdav_url))})
+            finally:
+                _close_cli_indexer(idx)
+        return {"action": "status", "vaults": items}
+    if not vault_path:
+        raise ValueError(f"--vault is required for --sync {action}")
+    indexer = MarkdownIndexer(vault_path, cfg)
+    try:
+        if action == "status":
+            return remote_sync.status(
+                indexer,
+                check_remote=bool(cfg.sync.enabled and cfg.sync.webdav_url),
+                remote_id=remote_id,
+            )
+        if action == "pull":
+            return remote_sync.pull(indexer, remote_id=remote_id)
+        if action == "push":
+            return remote_sync.push(indexer, remote_id=remote_id, takeover=takeover)
+        if action == "compact":
+            return remote_sync.compact(indexer, apply=apply, remote_id=remote_id, takeover=takeover)
+        raise ValueError(f"unknown --sync action: {action!r}")
+    finally:
+        _close_cli_indexer(indexer)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = ArgumentParser(prog="mortis-rag-mcp")
     parser.add_argument("--serve-mcp-stdio", action="store_true")
@@ -2747,7 +2883,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--migrate-ingest", action="store_true",
                         help="迁移旧 .mortis-parsed 镜像到文档库（默认 dry-run；不联网、不删除旧镜像）")
     parser.add_argument("--apply", action="store_true",
-                        help="仅 --migrate-ingest 或 --request-control 可用：真正写库（其余动作默认 dry-run）")
+                        help="仅 --migrate-ingest / --request-control / --sync compact 可用：真正执行写入")
     parser.add_argument("--list-requests", action="store_true",
                         help="只读列出本机付费请求意图（需 --vault；不发起请求）")
     parser.add_argument("--abandon-request", default=None, metavar="REQUEST_ID",
@@ -2756,12 +2892,19 @@ def main(argv: list[str] | None = None) -> int:
                         help="请求控制管理入口（需 --vault）：list|inspect|retry|abandon|release|"
                              "pause_route|resume_route|resolve_legacy|prune_audit（audit_complete 需要"
                              "向量证据，只能用 MCP 工具 kb_request_control）")
+    parser.add_argument("--sync", default=None,
+                        choices=("bind", "unbind", "status", "pull", "push", "compact"),
+                        help="WebDAV 跨设备索引同步管理入口：bind|unbind|status|pull|push|compact")
+    parser.add_argument("--remote-id", default=None, metavar="REMOTE_ID",
+                        help="WebDAV 远端库逻辑 ID（配合 --sync bind 使用）")
+    parser.add_argument("--takeover", action="store_true",
+                        help="显式接管远端软租约（仅 --sync push / compact）")
     parser.add_argument("--batch-id", default=None, metavar="BATCH_ID")
     parser.add_argument("--profile-fingerprint", default=None, metavar="FINGERPRINT")
     parser.add_argument("--request-ids", default=None, metavar="ID[,ID...]")
     parser.add_argument("--confirm-repeat-cost", action="store_true",
                         help="确认可能重复计费（retry / resolve_legacy 必需；--request-control 需配合 --apply 才落库）")
-    parser.add_argument("--vault", default=None, help="管理操作（--approve-reembedding / --migrate-ingest / --list-requests / --abandon-request / --request-control）的目标库路径")
+    parser.add_argument("--vault", default=None, help="管理操作的目标库路径")
     parser.add_argument("--quiet", action="store_true", help="静默模式，禁止输出到 stdout")
     args = parser.parse_args(argv)
     # 管理 action 互斥（E06）：一次只做一件事，避免组合出意外副作用。
@@ -2773,25 +2916,34 @@ def main(argv: list[str] | None = None) -> int:
         ("--list-requests", args.list_requests),
         ("--abandon-request", args.abandon_request is not None),
         ("--request-control", args.request_control is not None),
+        ("--sync", args.sync is not None),
     ) if value]
     if len(selected) > 1:
         parser.error("management actions are mutually exclusive: " + ", ".join(selected))
-    if args.apply and not (args.migrate_ingest or args.request_control is not None):
-        parser.error("--apply is only valid with --migrate-ingest or --request-control")
+    if args.apply and not (args.migrate_ingest or args.request_control is not None or args.sync == "compact"):
+        parser.error("--apply is only valid with --migrate-ingest, --request-control, or --sync compact")
     if not selected and not args.serve_mcp_stdio:
         parser.error("--serve-mcp-stdio is required")
     if selected and "--serve-mcp-stdio" not in selected:
-        # 管理操作必须显式指向目标库（正常 serve 不受此限制）。
-        # `--doctor` 例外：它不消费 vault_path（`doctor.run` 只用 app_config），强制
-        # `--vault` 会让文档里的 `python -m mortis_rag_mcp --doctor` 直接 exit 2
-        # （README / QUICKSTART 都是这条命令）。门禁只应该管**真的要用库的**动作。
-        if not args.vault and "--doctor" not in selected:
+        if not args.vault and "--doctor" not in selected and not (args.sync == "status"):
             parser.error("--vault is required for " + ", ".join(selected))
     # 坏配置绝不静默回落：显式 --app-config 或实际选中的 env 无效 → 退出 2。
     problem = _explicit_config_problem(args.app_config)
     if problem:
         sys.stderr.write(problem + "\n")
         return 2
+    if args.sync is not None:
+        result = sync_cli_action(
+            args.sync,
+            vault_path=args.vault,
+            remote_id=args.remote_id,
+            apply=bool(args.apply),
+            takeover=bool(args.takeover),
+            config_path=args.app_config,
+        )
+        if not args.quiet:
+            sys.stdout.write(json.dumps(result, ensure_ascii=False) + "\n")
+        return 0
     if args.list_requests:
         result = list_requests(vault_path=args.vault, config_path=args.app_config)
         if not args.quiet:

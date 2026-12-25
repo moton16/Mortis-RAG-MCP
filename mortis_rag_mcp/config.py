@@ -557,6 +557,172 @@ class RequestControlConfig:
 
 
 @dataclass(slots=True)
+class NavigationConfig:
+    """派生链接导航、跨篇向量近邻与查询期别名扩展配置（纯检索增强，不入缓存/embedding指纹）。"""
+
+    enabled: bool = True
+    links_enabled: bool = True
+    nav_max_bytes: int = 600
+    max_outlinks: int = 5
+    max_backlinks: int = 5
+    semantic_neighbors: int = 3
+    semantic_min_score: float = 0.55
+    alias_expansion_enabled: bool = True
+    alias_max_expansions: int = 5
+    glossary_filename: str = "_glossary.md"
+
+    def __post_init__(self) -> None:
+        for name in ("enabled", "links_enabled", "alias_expansion_enabled"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"navigation.{name} must be a boolean")
+        for name, low, high in (
+            ("nav_max_bytes", 128, 16384),
+            ("max_outlinks", 0, 50),
+            ("max_backlinks", 0, 50),
+            ("semantic_neighbors", 0, 20),
+            ("alias_max_expansions", 0, 20),
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:
+                raise ValueError(f"navigation.{name} must be an integer in [{low}, {high}], got {val!r}")
+        if (
+            isinstance(self.semantic_min_score, bool)
+            or not isinstance(self.semantic_min_score, (int, float))
+            or not math.isfinite(float(self.semantic_min_score))
+            or not -1.0 <= float(self.semantic_min_score) <= 1.0
+        ):
+            raise ValueError(
+                f"navigation.semantic_min_score must be a finite number in [-1.0, 1.0], "
+                f"got {self.semantic_min_score!r}"
+            )
+        self.semantic_min_score = float(self.semantic_min_score)
+        if not isinstance(self.glossary_filename, str):
+            raise ValueError("navigation.glossary_filename must be a string")
+        gf = self.glossary_filename.strip().replace("\\", "/")
+        if gf and (gf.startswith("/") or ".." in gf.split("/") or "\x00" in gf):
+            raise ValueError(f"navigation.glossary_filename must be a safe relative path: {gf!r}")
+        self.glossary_filename = gf
+
+
+SYNC_ROLES = ("publisher", "consumer")
+
+
+@dataclass(slots=True)
+class SyncConfig:
+    """WebDAV cross-device index sync configuration (never enters cache/embedding fingerprints)."""
+
+    enabled: bool = False
+    role: str = "consumer"
+    webdav_url: str = ""
+    username: str = ""
+    password: str = field(default="", repr=False)
+    password_file: str = ""
+    allow_insecure_http: bool = False
+    base_dir: str = "/mortis-rag-sync"
+    timeout: float = 30.0
+    max_retries: int = 3
+    retry_backoff: float = 1.0
+    part_size_mb: int = 16
+    auto_pull_on_start: bool = True
+    compact_warn_deltas: int = 30
+    compact_warn_ratio: float = 0.3
+    max_delta_bytes: int = 256 * 1024 * 1024
+    max_base_bytes: int = 1024 * 1024 * 1024
+    password_plaintext_warning: bool = False
+
+    def __post_init__(self) -> None:
+        if self.role not in SYNC_ROLES:
+            raise ValueError(f"sync.role must be one of {list(SYNC_ROLES)}, got {self.role!r}")
+        for name in ("enabled", "allow_insecure_http", "auto_pull_on_start", "password_plaintext_warning"):
+            if not isinstance(getattr(self, name), bool):
+                raise ValueError(f"sync.{name} must be a boolean")
+        for name in ("webdav_url", "username", "password", "password_file", "base_dir"):
+            if not isinstance(getattr(self, name), str):
+                raise ValueError(f"sync.{name} must be a string")
+        if (
+            isinstance(self.timeout, bool)
+            or not isinstance(self.timeout, (int, float))
+            or not math.isfinite(float(self.timeout))
+            or float(self.timeout) <= 0
+            or float(self.timeout) > 300
+        ):
+            raise ValueError(f"sync.timeout must be in (0, 300], got {self.timeout!r}")
+        self.timeout = float(self.timeout)
+        if isinstance(self.max_retries, bool) or not isinstance(self.max_retries, int) or not 0 <= self.max_retries <= 10:
+            raise ValueError(f"sync.max_retries must be an integer in [0, 10], got {self.max_retries!r}")
+        if (
+            isinstance(self.retry_backoff, bool)
+            or not isinstance(self.retry_backoff, (int, float))
+            or not math.isfinite(float(self.retry_backoff))
+            or float(self.retry_backoff) <= 0
+            or float(self.retry_backoff) > 60
+        ):
+            raise ValueError(f"sync.retry_backoff must be in (0, 60], got {self.retry_backoff!r}")
+        self.retry_backoff = float(self.retry_backoff)
+        for name, low, high in (
+            ("part_size_mb", 1, 512),
+            ("compact_warn_deltas", 1, 10000),
+            ("max_delta_bytes", 1024, 4 * 1024 * 1024 * 1024),
+            ("max_base_bytes", 1024, 8 * 1024 * 1024 * 1024),
+        ):
+            val = getattr(self, name)
+            if isinstance(val, bool) or not isinstance(val, int) or not low <= val <= high:
+                raise ValueError(f"sync.{name} must be an integer in [{low}, {high}], got {val!r}")
+        if (
+            isinstance(self.compact_warn_ratio, bool)
+            or not isinstance(self.compact_warn_ratio, (int, float))
+            or not math.isfinite(float(self.compact_warn_ratio))
+            or float(self.compact_warn_ratio) <= 0
+        ):
+            raise ValueError(
+                f"sync.compact_warn_ratio must be a positive finite number, got {self.compact_warn_ratio!r}"
+            )
+        self.compact_warn_ratio = float(self.compact_warn_ratio)
+
+
+def resolve_sync_password(sync_cfg: SyncConfig) -> str:
+    """Resolve WebDAV password from ``sync_cfg.password`` or ``sync_cfg.password_file``."""
+    if sync_cfg.password:
+        return sync_cfg.password
+    if sync_cfg.password_file:
+        path = Path(sync_cfg.password_file).expanduser()
+        return path.read_text(encoding="utf-8").rstrip("\r\n")
+    return ""
+
+
+@dataclass(slots=True)
+class AtlasConfig:
+    """透明 ``_atlas/`` Markdown 线索页护栏配置（Stage 4B；绝不进入缓存/embedding指纹）。"""
+
+    enabled: bool = True
+    prefixes: tuple[str, ...] = ("_atlas/",)
+    max_hints: int = 3
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.enabled, bool):
+            raise ValueError("atlas.enabled must be a boolean")
+        if isinstance(self.prefixes, str):
+            raw_prefixes: tuple[Any, ...] = (self.prefixes,)
+        elif isinstance(self.prefixes, (tuple, list)):
+            raw_prefixes = tuple(self.prefixes)
+        else:
+            raise ValueError(f"atlas.prefixes must be an array of strings, got {self.prefixes!r}")
+        cleaned: list[str] = []
+        for item in raw_prefixes:
+            if not isinstance(item, str):
+                raise ValueError(f"atlas.prefixes entries must be strings, got {item!r}")
+            p = item.replace("\\", "/").strip().strip("/")
+            if not p or "\x00" in p or ".." in p.split("/"):
+                raise ValueError(f"atlas.prefixes entry must be a safe relative prefix: {item!r}")
+            cleaned.append(p + "/")
+        if not cleaned:
+            raise ValueError("atlas.prefixes must not be empty")
+        self.prefixes = tuple(dict.fromkeys(cleaned))
+        if isinstance(self.max_hints, bool) or not isinstance(self.max_hints, int) or not 0 <= self.max_hints <= 20:
+            raise ValueError(f"atlas.max_hints must be an integer in [0, 20], got {self.max_hints!r}")
+
+
+@dataclass(slots=True)
 class AppConfig:
     # 空串 = 未配置默认库（0.3.0 起 vault 选择完全由用户级注册表接管，
     # 该字段仅作为 legacy [vault].path 的读取出口供自动迁移使用）。
@@ -606,6 +772,12 @@ class AppConfig:
     ignore_file: str = ".vaultignore"
     #: 外部请求控制策略与预算（v0.9.2）。追加在字段尾部，不影响既有位置参数。
     request_control: RequestControlConfig = field(default_factory=RequestControlConfig)
+    #: 轻路标导航与查询期别名扩展（Stage 2）。追加在尾部，绝不进入缓存或 embedding 指纹。
+    navigation: NavigationConfig = field(default_factory=NavigationConfig)
+    #: WebDAV 跨设备索引同步（Stage 3B）。追加在尾部，绝不进入缓存或 embedding 指纹。
+    sync: SyncConfig = field(default_factory=SyncConfig)
+    #: 透明 _atlas/ 线索页防呆护栏（Stage 4B）。追加在尾部，绝不进入缓存或 embedding 指纹。
+    atlas: AtlasConfig = field(default_factory=AtlasConfig)
 
     def __post_init__(self) -> None:
         self.vault_path = os.fspath(self.vault_path)
@@ -661,6 +833,12 @@ class AppConfig:
             raise ValueError("sync_enabled must be a boolean")
         if not isinstance(self.request_control, RequestControlConfig):
             raise ValueError("request_control must be a RequestControlConfig")
+        if not isinstance(self.navigation, NavigationConfig):
+            raise ValueError("navigation must be a NavigationConfig")
+        if not isinstance(self.sync, SyncConfig):
+            raise ValueError("sync must be a SyncConfig")
+        if not isinstance(self.atlas, AtlasConfig):
+            raise ValueError("atlas must be an AtlasConfig")
         out_dir = (self.ingest.output_dirname or "").strip("/\\ ")
         if not out_dir or ".." in Path(out_dir).parts or out_dir in (".", "/"):
             self.ingest.output_dirname = ".mortis-parsed"
@@ -1117,6 +1295,70 @@ def load_config(path: str | os.PathLike[str] | None = None) -> AppConfig:
         exclude_frontmatter_keys=exclude_fm,
         ignore_file=ignore_file,
         request_control=_load_request_control(data),
+        navigation=_load_navigation(data),
+        sync=_load_sync(data),
+        atlas=_load_atlas(data),
+    )
+
+
+def _load_atlas(data: Mapping[str, Any]) -> AtlasConfig:
+    section = _section(data, "atlas")
+    raw_prefixes = section.get("prefixes", ("_atlas/",))
+    if isinstance(raw_prefixes, str):
+        prefixes: tuple[str, ...] = (raw_prefixes,)
+    elif isinstance(raw_prefixes, (list, tuple)):
+        prefixes = tuple(raw_prefixes)
+    else:
+        raise ValueError(f"config key 'prefixes' must be an array of strings, got {raw_prefixes!r}")
+    return AtlasConfig(
+        enabled=_boolean(section, "enabled", True),
+        prefixes=prefixes,
+        max_hints=_numeric(section, {}, "max_hints", int, 3, 0, 20),
+    )
+
+
+def _load_sync(data: Mapping[str, Any]) -> SyncConfig:
+    section = _section(data, "sync")
+    raw_password = section.get("password", "")
+    if not isinstance(raw_password, str):
+        raise ValueError(f"config key 'password' must be a string, got {raw_password!r}")
+    # Flag non-empty literal passwords (no ${ENV} placeholder) without echoing the secret.
+    plaintext_warning = bool(raw_password.strip()) and "${" not in raw_password
+    return SyncConfig(
+        enabled=_boolean(section, "enabled", False),
+        role=str(_string(section, "role", "consumer")).strip().lower(),
+        webdav_url=str(_env(_string(section, "webdav_url", ""))),
+        username=str(_env(_string(section, "username", ""))),
+        password=str(_env(raw_password)),
+        password_file=str(_env(_string(section, "password_file", ""))),
+        allow_insecure_http=_boolean(section, "allow_insecure_http", False),
+        base_dir=str(_env(_string(section, "base_dir", "/mortis-rag-sync"))),
+        timeout=_numeric(section, {}, "timeout", float, 30.0, 0.0, 300.0),
+        max_retries=_numeric(section, {}, "max_retries", int, 3, 0, 10),
+        retry_backoff=_numeric(section, {}, "retry_backoff", float, 1.0, 0.0, 60.0),
+        part_size_mb=_numeric(section, {}, "part_size_mb", int, 16, 1, 512),
+        auto_pull_on_start=_boolean(section, "auto_pull_on_start", True),
+        compact_warn_deltas=_numeric(section, {}, "compact_warn_deltas", int, 30, 1, 10000),
+        compact_warn_ratio=_numeric(section, {}, "compact_warn_ratio", float, 0.3, 1e-6),
+        max_delta_bytes=_numeric(section, {}, "max_delta_bytes", int, 256 * 1024 * 1024, 1024),
+        max_base_bytes=_numeric(section, {}, "max_base_bytes", int, 1024 * 1024 * 1024, 1024),
+        password_plaintext_warning=plaintext_warning,
+    )
+
+
+def _load_navigation(data: Mapping[str, Any]) -> NavigationConfig:
+    section = _section(data, "navigation")
+    return NavigationConfig(
+        enabled=_boolean(section, "enabled", True),
+        links_enabled=_boolean(section, "links_enabled", True),
+        nav_max_bytes=_numeric(section, {}, "nav_max_bytes", int, 600, 128, 16384),
+        max_outlinks=_numeric(section, {}, "max_outlinks", int, 5, 0, 50),
+        max_backlinks=_numeric(section, {}, "max_backlinks", int, 5, 0, 50),
+        semantic_neighbors=_numeric(section, {}, "semantic_neighbors", int, 3, 0, 20),
+        semantic_min_score=_numeric(section, {}, "semantic_min_score", float, 0.55, -1.0, 1.0),
+        alias_expansion_enabled=_boolean(section, "alias_expansion_enabled", True),
+        alias_max_expansions=_numeric(section, {}, "alias_max_expansions", int, 5, 0, 20),
+        glossary_filename=_string(section, "glossary_filename", "_glossary.md"),
     )
 
 

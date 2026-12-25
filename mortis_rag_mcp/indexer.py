@@ -35,7 +35,16 @@ from .paid_requests import (
     paid_request_guard,
 )
 from .fsnotify import WindowsDirectoryWatcher
+from ._fs_utils import normalize_source_nfc
 from .fts import FtsIndex, unlink_fts_sidecars
+from ._indexer.aliases import AliasResolver
+from ._indexer.links import (
+    LinksIndex,
+    extract_links as _extract_links_fn,
+    find_semantic_neighbors as _find_semantic_neighbors_fn,
+    pack_nav_hints as _pack_nav_hints_fn,
+    unlink_links_sidecars,
+)
 from .ingest import INGEST_EXTS
 from .ingest.tables import iter_table_blocks, split_table_into_chunks
 from .providers import EmbeddingProvider, ProviderError, RerankerProvider, _is_loopback_endpoint, create_embedding_provider, create_media_provider, create_reranker_provider
@@ -295,10 +304,16 @@ class MarkdownIndexer:
         self._chunks_cache_loaded: bool = False
         self._vectors_cache_path: Path | None = None
         self._fts_cache_path: Path | None = None
+        self._links_cache_path: Path | None = None
         self._vectors_db_path: Path | None = None
         self._failed_cache_path: Path | None = None
         self._fts: FtsIndex | None = None
         self._fts_error: str | None = None
+        self._links: LinksIndex | None = None
+        self._links_error: str | None = None
+        self._links_needs_backfill: bool = False
+        self._alias_resolver = AliasResolver()
+        self._sync_status_cache: dict[str, Any] | None = None
         self._embedding_endpoint_offline: str | None = None
         self._vector_backend: Any = None
         if self.config.cache.enabled and self.config.cache.dir:
@@ -329,6 +344,13 @@ class MarkdownIndexer:
             except Exception as exc:
                 self._fts_error = f"{type(exc).__name__}: {exc}"
                 self._fts = None
+        # Derived links index (Stage 2): rebuildable sidecar SQLite, never blocks init.
+        nav_cfg = getattr(self.config, "navigation", None)
+        if (
+            self._links_cache_path is not None
+            and (nav_cfg is None or (nav_cfg.enabled and nav_cfg.links_enabled))
+        ):
+            self._open_links_index(check_backfill=True)
         # Vector backend seam: default memory (numpy brute-force over chunk.embedding);
         # sqlite_vec when configured AND importable, else falls back to memory.
         self._vector_backend = create_vector_backend(self.config.vector, self, self._vectors_db_path)
@@ -380,6 +402,10 @@ class MarkdownIndexer:
         if legacy and legacy[0] == self._vectors_meta():
             self._vectors_cache_path = legacy_bin
         self._fts_cache_path = fts_dir / f"vault_{key}.fts.sqlite"
+        links_dir = base / "links"
+        if getattr(self.config, "sync_enabled", True):
+            links_dir.mkdir(parents=True, exist_ok=True)
+        self._links_cache_path = links_dir / f"vault_{key}.links.sqlite"
         # sqlite-vec backend keeps its own db (never shares the FTS file).
         # 文件名必须带上 model 与 dimension：vec0 表的维度在建表时就固化了
         # （CREATE VIRTUAL TABLE ... vec0(embedding float[N])），改维度后
@@ -505,6 +531,11 @@ class MarkdownIndexer:
         if control is not None:
             try:
                 control.close()
+            except Exception:
+                pass
+        if getattr(self, "_links", None) is not None:
+            try:
+                self._links.close()
             except Exception:
                 pass
 
@@ -1221,6 +1252,188 @@ class MarkdownIndexer:
         if self._fts is not None:
             self._fts.delete_source(source)
 
+    # ------------------------------------------------- 导航派生索引（Stage 2）
+
+    def _open_links_index(self, *, check_backfill: bool = False) -> None:
+        if self._links_cache_path is None:
+            self._links = None
+            return
+        # Read-only sync_enabled=false mode must not eagerly create an empty links.sqlite.
+        if not getattr(self.config, "sync_enabled", True) and not self._links_cache_path.exists():
+            self._links = None
+            return
+        try:
+            idx = LinksIndex(self._links_cache_path)
+            if not idx.available:
+                self._links_error = idx.last_error or "Links index unavailable"
+                self._links = None
+                return
+            if idx.last_error:
+                self._links_error = idx.last_error
+            self._links = idx
+            if (
+                check_backfill
+                and getattr(self.config, "sync_enabled", True)
+                and not idx.has_any_links()
+                and any(s.lower().endswith((".md", ".markdown")) for s in self._chunks)
+            ):
+                self._links_needs_backfill = True
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+            self._links = None
+
+    def _visible_source_set(self) -> set[str]:
+        return {chunk.source for chunk in self.all_chunks()}
+
+    def _links_upsert_many(self, texts_by_source: dict[str, str]) -> None:
+        if self._links is None or not texts_by_source:
+            return
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not (nav_cfg.enabled and nav_cfg.links_enabled):
+            return
+        try:
+            visible = self._visible_source_set()
+            mapping = {
+                src: _extract_links_fn(text, src)
+                for src, text in texts_by_source.items()
+                if src in visible and src.lower().endswith((".md", ".markdown"))
+            }
+            if mapping:
+                self._links.upsert_sources(mapping)
+                if self._links.last_error:
+                    self._links_error = self._links.last_error
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+
+    def _links_delete(self, source: str) -> None:
+        if self._links is not None:
+            self._links.delete_source(source)
+
+    def _links_reconcile(self) -> None:
+        if self._links is None:
+            return
+        try:
+            self._links.reconcile_targets(self._visible_source_set())
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+
+    def _links_backfill_from_disk(self, files: Iterable[Path]) -> bool:
+        if self._links is None or not getattr(self.config, "sync_enabled", True):
+            return False
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not (nav_cfg.enabled and nav_cfg.links_enabled):
+            return False
+        try:
+            visible = self._visible_source_set()
+            mapping: dict[str, list[dict[str, Any]]] = {}
+            for path in files:
+                source = self._source(path)
+                if source not in visible or not source.lower().endswith((".md", ".markdown")):
+                    continue
+                try:
+                    text = path.read_bytes().decode("utf-8-sig")
+                except Exception:
+                    continue
+                mapping[source] = _extract_links_fn(text, source)
+            if mapping:
+                self._links.upsert_sources(mapping)
+            self._links_needs_backfill = False
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+            return True
+        except Exception as exc:
+            self._links_error = f"{type(exc).__name__}: {exc}"
+            return False
+
+    def invalidate_navigation_derived(self) -> None:
+        """Invalidate derived link & alias caches (e.g. after remote sync pull)."""
+        resolver = getattr(self, "_alias_resolver", None)
+        if resolver is not None:
+            resolver.invalidate()
+        links = getattr(self, "_links", None)
+        if links is not None:
+            links.clear()
+        self._links_error = None
+        if getattr(self.config, "sync_enabled", True) and links is not None:
+            self._links_needs_backfill = True
+
+    def expand_query_aliases(
+        self,
+        query: str,
+        *,
+        visible_chunks: Iterable[Chunk] | None = None,
+    ) -> dict[str, list[str]]:
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and (not nav_cfg.enabled or not nav_cfg.alias_expansion_enabled):
+            return {}
+        max_exp = int(getattr(nav_cfg, "alias_max_expansions", 5)) if nav_cfg is not None else 5
+        resolver = getattr(self, "_alias_resolver", None)
+        if resolver is None:
+            return {}
+        return resolver.expand_query(
+            self, query, max_expansions=max_exp, visible_chunks=visible_chunks
+        )
+
+    def nav_hints_for_read(
+        self,
+        *,
+        source: str,
+        start_line: int | None = None,
+        end_line: int | None = None,
+        chunk_id: str | None = None,
+    ) -> dict[str, Any] | None:
+        nav_cfg = getattr(self.config, "navigation", None)
+        if nav_cfg is not None and not nav_cfg.enabled:
+            return None
+        max_bytes = int(getattr(nav_cfg, "nav_max_bytes", 600)) if nav_cfg is not None else 600
+        max_out = int(getattr(nav_cfg, "max_outlinks", 5)) if nav_cfg is not None else 5
+        max_bl = int(getattr(nav_cfg, "max_backlinks", 5)) if nav_cfg is not None else 5
+        sem_limit = int(getattr(nav_cfg, "semantic_neighbors", 3)) if nav_cfg is not None else 3
+        sem_min = float(getattr(nav_cfg, "semantic_min_score", 0.55)) if nav_cfg is not None else 0.55
+
+        links_hint: dict[str, Any] | None = None
+        if (
+            self._links is not None
+            and (nav_cfg is None or nav_cfg.links_enabled)
+            and self._links.available
+        ):
+            visible = self._visible_source_set()
+            visible_nfc: set[str] = set()
+            for item in visible:
+                try:
+                    visible_nfc.add(normalize_source_nfc(item))
+                except ValueError:
+                    visible_nfc.add(item)
+            try:
+                src_nfc = normalize_source_nfc(source)
+            except ValueError:
+                src_nfc = source
+            if src_nfc in visible_nfc:
+                outlinks = self._links.get_outlinks(src_nfc, visible_sources=visible_nfc, limit=max_out)
+                backlinks, total_bl = self._links.get_backlinks(src_nfc, visible_sources=visible_nfc, limit=max_bl)
+                if outlinks or backlinks or total_bl:
+                    links_hint = {
+                        "outlinks": outlinks,
+                        "backlinks": backlinks,
+                        "total_backlinks": total_bl,
+                    }
+
+        neighbors: list[dict[str, Any]] = []
+        if sem_limit > 0:
+            neighbors = _find_semantic_neighbors_fn(
+                self,
+                source,
+                start_line=start_line,
+                end_line=end_line,
+                chunk_id=chunk_id,
+                limit=sem_limit,
+                min_score=sem_min,
+            )
+
+        return _pack_nav_hints_fn(links_hint, neighbors, max_bytes)
+
     def _chunk_has_vector(self, chunk: Chunk) -> bool:
         return _sync_engine.chunk_has_vector(self, chunk)
 
@@ -1531,6 +1744,8 @@ class MarkdownIndexer:
         *,
         exact_terms: list[str] | None = None,
         skip_semantic: bool = False,
+        alias_expansions: dict[str, list[str]] | None = None,
+        atlas_hints_out: list[dict[str, Any]] | None = None,
     ) -> list[Chunk]:
         return _search.search_single_vault(
             self,
@@ -1542,6 +1757,8 @@ class MarkdownIndexer:
             dedupe=dedupe,
             exact_terms=exact_terms,
             skip_semantic=skip_semantic,
+            alias_expansions=alias_expansions,
+            atlas_hints_out=atlas_hints_out,
         )
 
     @staticmethod
@@ -1749,6 +1966,15 @@ class MarkdownIndexer:
         }
         if self._fts_error is not None:
             payload["fts_error"] = self._fts_error
+        if self._links is not None and self._links.available:
+            visible = self._visible_source_set()
+            payload["links_stats"] = self._links.broken_summary(
+                visible_sources=visible, sample_limit=10
+            )
+            if self._links.last_error:
+                self._links_error = self._links.last_error
+        if self._links_error is not None:
+            payload["links_error"] = self._links_error
         if self._embedding_endpoint_offline is not None:
             payload["embedding_endpoint_offline"] = self._embedding_endpoint_offline
         return payload
@@ -1819,6 +2045,18 @@ class MarkdownIndexer:
             if not unlink_fts_sidecars(self._fts_cache_path):
                 removed = False
         self._fts_error = None
+        if self._links is not None:
+            try:
+                self._links.close()
+            except Exception:
+                pass
+            self._links = None
+        if self._links_cache_path is not None:
+            if not unlink_links_sidecars(self._links_cache_path):
+                removed = False
+        self._links_error = None
+        self._links_needs_backfill = False
+        self._alias_resolver.invalidate()
         self._embedding_endpoint_offline = None
         try:
             self._vector_backend.purge()
@@ -1853,6 +2091,17 @@ class MarkdownIndexer:
             if self._fts_cache_path is not None:
                 unlink_fts_sidecars(self._fts_cache_path)
             self._fts_error = None
+            if self._links is not None:
+                try:
+                    self._links.close()
+                except Exception:
+                    pass
+                self._links = None
+            if self._links_cache_path is not None:
+                unlink_links_sidecars(self._links_cache_path)
+            self._links_error = None
+            self._links_needs_backfill = False
+            self._alias_resolver.invalidate()
             self._embedding_endpoint_offline = None
         with self._sync_lock:
             self._chunks.clear()
@@ -1872,6 +2121,12 @@ class MarkdownIndexer:
                     self._vector_backend.purge()
                 except Exception:
                     pass
+            nav_cfg = getattr(self.config, "navigation", None)
+            if (
+                self._links_cache_path is not None
+                and (nav_cfg is None or (nav_cfg.enabled and nav_cfg.links_enabled))
+            ):
+                self._open_links_index(check_backfill=False)
             result = self._sync_locked()
             # _sync_locked's FTS hooks are no-ops while _fts is None; recreate the
             # index instance so the rebuild actually repopulates it.

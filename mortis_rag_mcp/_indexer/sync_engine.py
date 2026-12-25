@@ -141,13 +141,24 @@ def _bounded_resume_mode(owner: MarkdownIndexer) -> bool:
         if getattr(_request_control(owner), "mode", "") else bounded_resume_enabled()
 
 
-def _background_embedding_is_manual(owner: MarkdownIndexer) -> bool:
-    """后台策略 `manual`：不得自动计算外部向量（文本**与**媒体共用同一判据）。
+def _is_sync_consumer(owner: MarkdownIndexer) -> bool:
+    sync_cfg = getattr(getattr(owner, "config", None), "sync", None)
+    return bool(
+        sync_cfg is not None
+        and getattr(sync_cfg, "enabled", False)
+        and str(getattr(sync_cfg, "role", "consumer")).strip().lower() == "consumer"
+    )
 
-    这个判据必须对所有付费后台路径生效，而不是只在文档嵌入路径里判一次 ——
+
+def _background_embedding_is_manual(owner: MarkdownIndexer) -> bool:
+    """后台策略 `manual` 或 WebDAV `consumer` 角色：不得自动计算向量（文本与媒体共用）。
+
+    这个判据必须对所有后台嵌入路径生效，而不是只在文档嵌入路径里判一次 ——
     否则配了 `manual` 的用户会以为已经停止自动付费，媒体阶段却照发 POST
     （v0.9.2 复核修正）。
     """
+    if _is_sync_consumer(owner):
+        return True
     rc = _request_control(owner)
     return str(getattr(rc, "background_embedding", "enabled") or "enabled").strip().lower() == "manual"
 
@@ -1088,6 +1099,12 @@ def embed_missing(owner: MarkdownIndexer) -> bool:
     if not pending:
         return reused > 0 or owner.failed_files != failed_before
 
+    if _is_sync_consumer(owner):
+        # WebDAV consumer 角色绝不自动调用任何 embedding（含付费、local_free 与 static）。
+        owner._embedding_paused = True
+        owner._sync_progress["phase"] = "consumer_skip_embed"
+        return reused > 0 or owner.failed_files != failed_before
+
     if owner.config.embedding.mode == "external" and not _paid_embedding_allowed(owner):
         # R2/bounded_resume：仅明确撤销、明确暂停、后台策略 manual 或续算不可用
         # 才暂停索引；**不再**因为"存在未决意图"冻结整个 profile。
@@ -1275,6 +1292,12 @@ def revoke_source(owner: MarkdownIndexer, source: str, *, reason: str) -> bool:
     for chunk_id in ids:
         owner._pending_vectors.pop(chunk_id, None)
     owner._fts_delete(source)
+    links_del = getattr(owner, "_links_delete", None)
+    if callable(links_del):
+        links_del(source)
+    alias_resolver = getattr(owner, "_alias_resolver", None)
+    if alias_resolver is not None:
+        alias_resolver.invalidate()
     if ids:
         try:
             owner._vector_backend.delete_vectors(ids)
@@ -1457,6 +1480,10 @@ def media_native_for_revision(owner: MarkdownIndexer, store: Any, source: str, r
     # `owner._paid_control_store()` 与「媒体未决意图」探查排在 `is_local_free` 之前，
     # 结果每轮都被后置的短路丢弃——纯浪费，且破坏了「零成本端点完全不触意图库」
     # 这条性质。判序改为先看成本，付费路径一行未动。
+    if _is_sync_consumer(owner):
+        owner._sync_progress["media_deferred"] = True
+        owner._sync_progress["media_deferred_reason"] = "SYNC_CONSUMER"
+        return chunks
     local_free = bool(getattr(provider, "is_local_free", False))
     # 后台策略 `manual`（v0.9.2 复核修正）：付费媒体同样不得自动计算 —— 这个键此前
     # 只在文档嵌入路径生效，配了 manual 的用户仍会被 watch/启动触发的原生媒体 POST
@@ -1606,6 +1633,7 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
             revoked = revoke_source(owner, source, reason="visibility/policy") or revoked
     found: set[str] = set()
     changed: list[tuple[str, str, list[Chunk], tuple[int, int, int], int]] = []
+    changed_link_texts: dict[str, str] = {}
     # 时间戳刻度探测的样本：直接复用本循环本来就要做的 stat（零额外 I/O）。
     mtime_samples: list[int] = []
     files = [path for path in scan.found
@@ -1659,6 +1687,8 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
             # mtime 语义上是"内容最后一次变化的时间"，而不是每次 touch 都更新。
             mtime = float(stat.st_mtime)
             chunks = owner._chunk_file(source, text, mtime)
+            if source.lower().endswith((".md", ".markdown")):
+                changed_link_texts[source] = text
             changed.append(
                 (source, signature, chunks, fast_sig, verified_at_ns)
             )
@@ -1853,7 +1883,9 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
         # profile-scoped vectors instead of recharging the successful text stage.
         prior_by_id = {c.id: c for c in old_chunks or ()}
         from .token_chunking import embedding_key as text_embedding_key
+        from ..embedding_capabilities import portable_vector_fingerprint as _portable_fp
         profile = owner._embedding_profile
+        portable_fp = _portable_fp(profile) if profile is not None else ""
         for chunk in chunks:
             if chunk.metadata.get("kind") == "media_native" or chunk.metadata.get("embedding_disabled"):
                 continue
@@ -1862,12 +1894,23 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
                 (chunk.metadata["blob_sha256"],) if chunk.metadata.get("blob_sha256") else ())
             key = text_embedding_key(_document_input(owner, chunk.content), profile.fingerprint,
                                      profile.preprocess_version, hashes)
-            if prior is not None and _reuse_key(prior) == key:
+            prior_portable = prior.metadata.get("portable_vector_fingerprint") if prior is not None else None
+            reusable = prior is not None and (
+                _reuse_key(prior) == key
+                or (
+                    bool(portable_fp)
+                    and prior_portable == portable_fp
+                    and prior.content == chunk.content
+                )
+            )
+            if reusable:
                 vector = prior.embedding
                 if vector is None and owner._vectors_on_disk:
                     vector = owner._vector_backend.get_vectors([prior.id]).get(prior.id)
                 if vector is not None and len(vector):
                     chunk.embedding = _to_emb(vector)
+                    if prior_portable:
+                        chunk.metadata["portable_vector_fingerprint"] = prior_portable
         owner._chunks[source] = chunks
         owner._signatures[source] = signature
         owner._stat_cache[source] = fast_sig
@@ -1895,6 +1938,44 @@ def run_sync(owner: MarkdownIndexer) -> list[Chunk]:
     removed: set[str] = (set(owner._chunks) - found) if scan.complete else set()
     for source in removed:
         revoked = revoke_source(owner, source, reason="removed") or revoked
+
+    if _is_sync_consumer(owner) and changed:
+        try:
+            from .remote_sync import record_local_dirty
+            record_local_dirty(
+                owner,
+                {
+                    src: sig
+                    for src, sig, _cs, _fs, _va in changed
+                    if not src.startswith(".mortis-parsed/")
+                },
+            )
+        except Exception:
+            pass
+
+    # Stage 2: 显式双链派生索引（与 chunks.bin 完全解耦）。
+    # - 变更/新增的 .md/.markdown 在这里写入；
+    # - 温缓存升级（links.sqlite 为空）时做一次性补扫，避免 Fast-Stat 永久跳过旧笔记；
+    # - 文件集合变化或补扫完成后在单事务内重解析全部 resolved_target，并失效别名缓存。
+    links_upsert_many = getattr(owner, "_links_upsert_many", None)
+    links_reconcile = getattr(owner, "_links_reconcile", None)
+    links_backfill = getattr(owner, "_links_backfill_from_disk", None)
+    did_links_backfill = False
+    if callable(links_upsert_many) and changed_link_texts:
+        links_upsert_many(changed_link_texts)
+    if (
+        callable(links_backfill)
+        and getattr(owner, "_links_needs_backfill", False)
+        and scan.complete
+        and getattr(owner.config, "sync_enabled", True)
+    ):
+        did_links_backfill = bool(links_backfill(files))
+    if changed or removed or revoked or did_links_backfill:
+        alias_resolver = getattr(owner, "_alias_resolver", None)
+        if alias_resolver is not None:
+            alias_resolver.invalidate()
+        if callable(links_reconcile):
+            links_reconcile()
     if documents and (changed or removed or revoked):
         try:
             owner.document_store(write=True).mark_derived_generation(

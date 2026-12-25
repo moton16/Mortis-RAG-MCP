@@ -14,6 +14,7 @@ import json
 from pathlib import Path
 from typing import Any, TYPE_CHECKING
 
+from .._fs_utils import normalize_source_nfc
 from ..registry import VaultEntry, normalize_vault_key
 from .._indexer.models import Chunk, SearchFilter, dedupe_by_content_hash
 from .._indexer.search import rerank_chunks, resolve_rerank_inputs
@@ -101,6 +102,24 @@ def apply_budget(
         if _measure_payload_bytes(cand_all) <= budget_bytes:
             return cand_all
 
+        # 1b. 优先裁剪 atlas_hints（绝不为了二手线索页牺牲一手 chunks）
+        if base_meta.get("atlas_hints"):
+            trimmed_hints = list(base_meta["atlas_hints"])
+            while trimmed_hints:
+                trimmed_hints.pop()
+                cand_trimmed = dict(base_meta)
+                if trimmed_hints:
+                    cand_trimmed["atlas_hints"] = list(trimmed_hints)
+                else:
+                    cand_trimmed.pop("atlas_hints", None)
+                cand_trimmed["chunks"] = all_chunks
+                cand_trimmed["truncated"] = False
+                cand_trimmed["returned"] = N
+                cand_trimmed["next_offset"] = orig_offset + N
+                if _measure_payload_bytes(cand_trimmed) <= budget_bytes:
+                    return cand_trimmed
+            base_meta = {k: v for k, v in base_meta.items() if k != "atlas_hints"}
+
         # 2. 对正整数前缀 1..N-1 进行二分查找（truncated=True，无 hint）
         best_k = 0
         if N > 1:
@@ -136,6 +155,16 @@ def apply_budget(
             cand_zero["next_offset"] = orig_offset
             if _measure_payload_bytes(cand_zero) <= budget_bytes:
                 return cand_zero
+            if "expanded_aliases" in base_meta:
+                slim_meta = {k: v for k, v in base_meta.items() if k != "expanded_aliases"}
+                cand_zero_slim = dict(slim_meta)
+                cand_zero_slim["chunks"] = []
+                cand_zero_slim["truncated"] = False
+                cand_zero_slim["returned"] = 0
+                cand_zero_slim["next_offset"] = orig_offset
+                if _measure_payload_bytes(cand_zero_slim) <= budget_bytes:
+                    return cand_zero_slim
+                return _build_overflow_response(slim_meta, orig_offset, budget_bytes, mode="flat")
             return _build_overflow_response(base_meta, orig_offset, budget_bytes, mode="flat")
 
         # N > 0 且首条放不下：测试带 hint 的空包络
@@ -148,6 +177,16 @@ def apply_budget(
 
         if _measure_payload_bytes(zero_res) <= budget_bytes:
             return zero_res
+
+        if "expanded_aliases" in base_meta:
+            slim_meta = {k: v for k, v in base_meta.items() if k != "expanded_aliases"}
+            return apply_budget(
+                {**slim_meta, "chunks": all_chunks},
+                budget_bytes,
+                orig_offset=orig_offset,
+                preview=preview,
+                group_orig_offsets=group_orig_offsets,
+            )
 
         # 空包络亦超出预算：显式 metadata 溢出声明
         return _build_overflow_response(base_meta, orig_offset, budget_bytes, mode="flat")
@@ -208,6 +247,19 @@ def apply_budget(
         if _measure_payload_bytes(cand_all) <= budget_bytes:
             return cand_all
 
+        # 1b. 分组模式同样优先裁剪 atlas_hints，避免挤占一手 chunks
+        if base_meta.get("atlas_hints"):
+            trimmed_hints = list(base_meta["atlas_hints"])
+            while trimmed_hints:
+                trimmed_hints.pop()
+                if trimmed_hints:
+                    base_meta["atlas_hints"] = list(trimmed_hints)
+                else:
+                    base_meta.pop("atlas_hints", None)
+                cand_trimmed = _construct_grouped_candidate(total_chunks, truncated=False)
+                if _measure_payload_bytes(cand_trimmed) <= budget_bytes:
+                    return cand_trimmed
+
         # 2. 二分查找正整数前缀 1..total_chunks-1
         best_k = 0
         if total_chunks > 1:
@@ -230,6 +282,15 @@ def apply_budget(
             cand_zero = _construct_grouped_candidate(0, truncated=False)
             if _measure_payload_bytes(cand_zero) <= budget_bytes:
                 return cand_zero
+            if "expanded_aliases" in base_meta:
+                slim_meta = {k: v for k, v in base_meta.items() if k != "expanded_aliases"}
+                return apply_budget(
+                    {**slim_meta, "groups": all_groups},
+                    budget_bytes,
+                    orig_offset=orig_offset,
+                    preview=preview,
+                    group_orig_offsets=group_orig_offsets,
+                )
             return _build_overflow_response(
                 base_meta, orig_offset, budget_bytes, mode="grouped",
                 group_next_offsets=vault_orig_map,
@@ -240,6 +301,16 @@ def apply_budget(
         cand_zero_hint["budget_hint"] = "use compact or increase budget_bytes"
         if _measure_payload_bytes(cand_zero_hint) <= budget_bytes:
             return cand_zero_hint
+
+        if "expanded_aliases" in base_meta:
+            slim_meta = {k: v for k, v in base_meta.items() if k != "expanded_aliases"}
+            return apply_budget(
+                {**slim_meta, "groups": all_groups},
+                budget_bytes,
+                orig_offset=orig_offset,
+                preview=preview,
+                group_orig_offsets=group_orig_offsets,
+            )
 
         # 空包络溢出
         return _build_overflow_response(
@@ -332,6 +403,14 @@ def fanout_search(
     query_by_space: dict[str, Any] = {}
     participating = []
     indexer_by_path: dict[str, Any] = {}
+    merged_aliases: dict[str, list[str]] = {}
+    merged_alias_seen: set[str] = set()
+    nav_cfg = getattr(server.config, "navigation", None)
+    max_merged_aliases = int(getattr(nav_cfg, "alias_max_expansions", 5)) if nav_cfg is not None else 5
+    atlas_cfg = getattr(server.config, "atlas", None)
+    max_atlas_hints = int(getattr(atlas_cfg, "max_hints", 3)) if atlas_cfg is not None else 3
+    merged_atlas_hints: list[dict[str, Any]] = []
+    merged_atlas_seen: set[tuple[str, str]] = set()
 
     for entry in entries:
         try:
@@ -398,6 +477,31 @@ def fanout_search(
                             errors[f"_query_embedding:{space}"] = str(exc)
                 query_vector = query_by_space[space]
                 skip_semantic = query_vector is None
+            vault_aliases: dict[str, list[str]] = {}
+            expander = getattr(indexer, "expand_query_aliases", None)
+            if query and callable(expander):
+                try:
+                    vault_aliases = expander(query) or {}
+                except Exception:
+                    vault_aliases = {}
+            if vault_aliases:
+                used = len(merged_alias_seen)
+                for term, items in vault_aliases.items():
+                    if used >= max_merged_aliases:
+                        break
+                    bucket = merged_aliases.setdefault(term, [])
+                    for item in items:
+                        if used >= max_merged_aliases:
+                            break
+                        cf = str(item).casefold()
+                        if cf in merged_alias_seen:
+                            continue
+                        merged_alias_seen.add(cf)
+                        bucket.append(item)
+                        used += 1
+                    if not bucket:
+                        merged_aliases.pop(term, None)
+            vault_atlas_hints: list[dict[str, Any]] = []
             chunks = indexer.search(
                 query,
                 per_vault_k,
@@ -407,7 +511,25 @@ def fanout_search(
                 dedupe=dedupe,
                 exact_terms=exact_terms,
                 skip_semantic=skip_semantic,
+                alias_expansions=vault_aliases,
+                atlas_hints_out=vault_atlas_hints,
             )
+            if vault_atlas_hints and len(merged_atlas_hints) < max_atlas_hints:
+                for hint in vault_atlas_hints:
+                    if len(merged_atlas_hints) >= max_atlas_hints:
+                        break
+                    src_raw = str(hint.get("source") or "")
+                    try:
+                        src_nfc = normalize_source_nfc(src_raw)
+                    except ValueError:
+                        src_nfc = src_raw
+                    dedupe_key = (entry.path, src_nfc)
+                    if dedupe_key in merged_atlas_seen:
+                        continue
+                    merged_atlas_seen.add(dedupe_key)
+                    item = dict(hint)
+                    item["vault"] = entry.path
+                    merged_atlas_hints.append(item)
             participating.append(indexer)
             indexer_by_path[entry.path] = indexer
             for chunk in chunks:
@@ -598,6 +720,10 @@ def fanout_search(
                 "chunks": grp_chunks,
             })
         res: dict[str, Any] = {"groups": groups, "searched": searched, "errors": errors, "excluded_solo": excluded_solo}
+        if merged_aliases:
+            res["expanded_aliases"] = merged_aliases
+        if merged_atlas_hints:
+            res["atlas_hints"] = merged_atlas_hints
         if indexing_vaults:
             res["indexing_vaults"] = indexing_vaults
             res["indexing_in_progress"] = True
@@ -629,6 +755,10 @@ def fanout_search(
             data["vault_name"] = entry.name
         out_chunks.append(data)
     res = {"chunks": out_chunks, "searched": searched, "errors": errors, "excluded_solo": excluded_solo}
+    if merged_aliases:
+        res["expanded_aliases"] = merged_aliases
+    if merged_atlas_hints:
+        res["atlas_hints"] = merged_atlas_hints
     if indexing_vaults:
         res["indexing_vaults"] = indexing_vaults
         res["indexing_in_progress"] = True

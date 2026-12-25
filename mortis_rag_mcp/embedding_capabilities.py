@@ -298,6 +298,41 @@ def validate_vector(values: Iterable[Any], profile: ResolvedEmbeddingProfile) ->
     return normalized
 
 
+def portable_vector_spec(profile: ResolvedEmbeddingProfile) -> dict[str, Any]:
+    """Canonical cross-device vector-space specification for remote index sync.
+
+    Explicitly excludes host/connection/evidence fields (``endpoint``,
+    ``endpoint_revision``, ``evidence_reference``, credentials, adapter host
+    details) so a strong machine using a local GPU server and a weak consumer
+    querying a cloud API with the same model/contract share one identity.
+    """
+    validate_profile(profile)
+    return {
+        "model": profile.model,
+        "model_revision": profile.model_revision,
+        "effective_dim": profile.effective_dim,
+        "request_dim": profile.request_dim,
+        "dimensions_protocol": profile.dimensions_protocol,
+        "query_template": profile.query_template,
+        "document_template": profile.document_template,
+        "preprocess_version": profile.preprocess_version,
+        "normalization": profile.normalization,
+        "modalities": list(profile.modalities),
+        "alignment_space_id": profile.alignment_space_id,
+    }
+
+
+def portable_vector_fingerprint(profile: ResolvedEmbeddingProfile) -> str:
+    """SHA-256 digest of :func:`portable_vector_spec`."""
+    encoded = json.dumps(
+        portable_vector_spec(profile),
+        sort_keys=True,
+        separators=(",", ":"),
+        ensure_ascii=True,
+    )
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
 def embedding_key(profile: ResolvedEmbeddingProfile, text: str, modality: str = "text", media_hash: str = "") -> str:
     material = json.dumps([profile.fingerprint, modality, text, media_hash, profile.preprocess_version], ensure_ascii=True, separators=(",", ":"))
     return hashlib.sha256(material.encode()).hexdigest()

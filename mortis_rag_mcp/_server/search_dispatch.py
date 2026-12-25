@@ -134,6 +134,15 @@ def _search_single_vault(
             )
         return res_cold
 
+    expanded_aliases: dict[str, list[str]] = {}
+    expander = getattr(indexer, "expand_query_aliases", None)
+    if query.strip() and callable(expander):
+        try:
+            expanded_aliases = expander(query) or {}
+        except Exception:
+            expanded_aliases = {}
+
+    atlas_hints: list[dict[str, Any]] = []
     results = indexer.search(
         query,
         top_k,
@@ -141,6 +150,8 @@ def _search_single_vault(
         filters=search_filters,
         dedupe=bool(dedupe),
         exact_terms=exact_terms,
+        alias_expansions=expanded_aliases,
+        atlas_hints_out=atlas_hints,
     )
     if compact:
         res_dict: dict[str, Any] = {
@@ -150,6 +161,10 @@ def _search_single_vault(
         }
     else:
         res_dict = {"chunks": [chunk.to_dict(preview=preview, query_tokens=query_tokens) for chunk in results]}
+    if expanded_aliases:
+        res_dict["expanded_aliases"] = expanded_aliases
+    if atlas_hints:
+        res_dict["atlas_hints"] = atlas_hints
     if r_status["indexing_in_progress"]:
         res_dict["indexing_in_progress"] = True
         res_dict["indexing_progress"] = r_status["indexing_progress"]

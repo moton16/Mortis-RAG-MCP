@@ -39,6 +39,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator, Mapping, Sequence
 
+from ._fs_utils import (
+    FileLockError,
+    FileLockTimeoutError,
+    _FileMutex,
+    _file_mutex_for,
+    exclusive_file_lock,
+    normalize_source_nfc,
+)
 from .config import AppConfig, is_windows_reserved_segment
 
 # --------------------------------------------------------------------------- 常量
@@ -596,39 +604,26 @@ _DRIVE_RE = re.compile(r"^[A-Za-z]:")
 
 
 def normalize_source_path(source: str, vault_path: str | Path) -> str:
-    """把 source 规范成库内相对 POSIX 路径（含原后缀），否则抛 `SourcePathError`。
+    """把 source 规范成库内相对 POSIX 路径（含原后缀，NFC 归一化），否则抛 `SourcePathError`。
 
     拒绝：空、绝对路径、盘符、UNC、NUL、"."、".."、任何上跳、resolve 后不在库内。
     `a.pdf` 与 `a.docx` 是不同源（后缀不可丢，§12.2）。
     """
     fix = "传入库内相对路径，例如 papers/attention.pdf（使用正斜杠，不得上跳或绝对化）"
-    if not isinstance(source, str) or not source:
-        raise SourcePathError("source 不能为空", fix=fix)
-    if "\x00" in source:
-        raise SourcePathError("source 含 NUL 字符", fix=fix)
+    try:
+        rel = normalize_source_nfc(source)
+    except ValueError as exc:
+        raise SourcePathError(str(exc), fix=fix) from exc
 
-    raw = source.replace("\\", "/")
-    if raw.startswith("//"):
-        raise SourcePathError(f"source 是 UNC 路径，禁止：{source!r}", fix=fix)
-    if _DRIVE_RE.match(raw):
-        raise SourcePathError(f"source 含盘符，禁止：{source!r}", fix=fix)
-    if raw.startswith("/"):
-        raise SourcePathError(f"source 是绝对路径，禁止：{source!r}", fix=fix)
-
-    parts = raw.split("/")
-    for part in parts:
-        if part in ("", "."):
-            raise SourcePathError(f"source 含空段或 '.'，禁止：{source!r}", fix=fix)
-        if part == "..":
-            raise SourcePathError(f"source 含上跳 '..'，禁止：{source!r}", fix=fix)
+    raw_parts = source.replace("\\", "/").split("/")
+    for part in rel.split("/"):
         if is_windows_reserved_segment(part):
             raise SourcePathError(
                 f"source 含 Windows 设备名（{part!r}），禁止：{source!r}",
                 fix="Win32 下设备名不是普通文件；请重命名后再摄取。",
             )
 
-    rel = "/".join(parts)
-    full = os.path.realpath(os.path.join(os.fspath(Path(vault_path).expanduser()), *parts))
+    full = os.path.realpath(os.path.join(os.fspath(Path(vault_path).expanduser()), *raw_parts))
     if not is_within(full, vault_path):
         raise SourcePathError(
             f"source 经符号链接解析后越出知识库根：{source!r}", fix=fix
@@ -638,138 +633,28 @@ def normalize_source_path(source: str, vault_path: str | Path) -> str:
 
 # --------------------------------------------------------------------------- OS 锁
 
-_LOCK_REGISTRY: dict[str, "_FileMutex"] = {}
-_LOCK_REGISTRY_GUARD = threading.Lock()
-
-
-class _FileMutex:
-    """线程内可重入 + 跨线程/跨进程互斥的固定 OS 锁（§12.4）。
-
-    - 进程内：`threading.Lock` 保证同一路径同一时刻只有一个线程真正持锁；同一线程
-      重入直接放行（嵌套 mutation 不自死锁）。
-    - 跨进程：Windows msvcrt / POSIX fcntl 的字节范围锁。
-    - 超时或创建/打开失败一律不 fail-open：返回 False 或抛 `LockUnavailable`。
-    """
-
-    def __init__(self, path: str | Path) -> None:
-        self.path = Path(path)
-        self._mutex = threading.Lock()
-        self._local = threading.local()
-        self._handle: Any = None
-
-    def acquire(self, timeout: float) -> bool:
-        depth = getattr(self._local, "depth", 0)
-        if depth > 0:
-            self._local.depth = depth + 1
-            return True
-        if not self._mutex.acquire(timeout=max(0.0, timeout)):
-            return False
-        try:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-            handle = open(self.path, "a+b")
-        except OSError as exc:
-            self._mutex.release()
-            raise LockUnavailable(
-                f"无法创建/打开 mutation 锁文件 {self.path}: {exc}",
-                fix="检查缓存根目录权限；不要把缓存根放到只读或不可写位置。",
-            )
-        if not self._acquire_os(handle, timeout):
-            try:
-                handle.close()
-            finally:
-                self._mutex.release()
-            return False
-        self._handle = handle
-        self._local.depth = 1
-        return True
-
-    def release(self) -> None:
-        depth = getattr(self._local, "depth", 0)
-        if depth > 1:
-            self._local.depth = depth - 1
-            return
-        self._local.depth = 0
-        handle = self._handle
-        self._handle = None
-        try:
-            if handle is not None:
-                _release_os_lock(handle)
-        finally:
-            if handle is not None:
-                try:
-                    handle.close()
-                except OSError:
-                    pass
-            self._mutex.release()
-
-    @staticmethod
-    def _acquire_os(handle: Any, timeout: float) -> bool:
-        deadline = time.monotonic() + max(0.0, timeout)
-        while True:
-            if _try_os_lock(handle):
-                return True
-            if time.monotonic() >= deadline:
-                return False
-            time.sleep(0.03)
-
-
-def _try_os_lock(handle: Any) -> bool:
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
-            return True
-        import fcntl
-
-        fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        return True
-    except OSError:
-        return False
-
-
-def _release_os_lock(handle: Any) -> None:
-    try:
-        if os.name == "nt":
-            import msvcrt
-
-            handle.seek(0)
-            msvcrt.locking(handle.fileno(), msvcrt.LK_UNLCK, 1)
-        else:
-            import fcntl
-
-            fcntl.flock(handle.fileno(), fcntl.LOCK_UN)
-    except OSError:
-        pass
-
-
-def _file_mutex_for(path: str | Path) -> _FileMutex:
-    """按规范化真实路径复用同一 `_FileMutex`，让同进程多实例也互相排斥。"""
-    try:
-        key = os.path.normcase(os.path.realpath(os.fspath(path)))
-    except OSError:
-        key = os.path.normcase(os.path.abspath(os.fspath(path)))
-    with _LOCK_REGISTRY_GUARD:
-        mutex = _LOCK_REGISTRY.get(key)
-        if mutex is None:
-            mutex = _FileMutex(path)
-            _LOCK_REGISTRY[key] = mutex
-        return mutex
-
 
 @contextlib.contextmanager
 def _mutation_lock(layout: StorageLayout, timeout: float = MUTATION_LOCK_TIMEOUT):
-    mutex = _file_mutex_for(layout.mutation_lock_path)
-    if not mutex.acquire(timeout):
+    lock_cm = exclusive_file_lock(
+        layout.mutation_lock_path, timeout=timeout, poll_interval=0.03
+    )
+    try:
+        lock_cm.__enter__()
+    except FileLockTimeoutError as exc:
         raise LockUnavailable(
             f"mutation 锁被占用，{timeout:.1f}s 内未取得：{layout.mutation_lock_path}",
             fix="稍后重试；若长期占用，检查是否有崩溃残留的 writer 进程。",
-        )
+        ) from exc
+    except FileLockError as exc:
+        raise LockUnavailable(
+            f"无法创建/打开 mutation 锁文件 {layout.mutation_lock_path}: {exc}",
+            fix="检查缓存根目录权限；不要把缓存根放到只读或不可写位置。",
+        ) from exc
     try:
         yield
     finally:
-        mutex.release()
+        lock_cm.__exit__(None, None, None)
 
 
 # --------------------------------------------------------------------------- 校验/JSON

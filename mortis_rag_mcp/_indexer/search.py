@@ -17,6 +17,7 @@ import math
 import re
 from typing import Any, TYPE_CHECKING
 
+from .atlas import partition_atlas_chunks
 from .models import Chunk, SearchFilter, _EMB_DTYPE, dedupe_by_content_hash, dedupe_by_occurrence
 
 if TYPE_CHECKING:
@@ -338,19 +339,9 @@ def _cjk_bigram_runs(query: str) -> list[tuple[str, ...]]:
     return runs
 
 
-def fts_query(query: str) -> str | None:
-    """Build an FTS5 MATCH expression from tokens of length >= 3.
-
-    Returns None when no such token survives (e.g. a 2-char CJK query like
-    "银狼"), so the caller skips the BM25 route and the bigram lexical route
-    covers the query instead. Trigram cannot match <3-char queries.
-
-    中文特判：FTS5 用的是 trigram 分词器（索引的是 3 字滑窗），而查询侧把
-    整段连续 CJK 当一个引号短语的话，必须"原样连续出现"才命中。长度 >= 4 的
-    CJK 段切成 3 字滑窗、用 OR 连接，让 BM25 按命中滑窗数量给分级召回。
-    """
+def _fts_single_expr(text: str) -> str | None:
     terms: list[str] = []
-    for piece in _WORD_RE.findall(query):
+    for piece in _WORD_RE.findall(text):
         for word in _ASCII_RE.findall(piece):
             if len(word) >= 3:
                 terms.append('"' + word.lower().replace('"', '""') + '"')
@@ -370,6 +361,43 @@ def fts_query(query: str) -> str | None:
     return " AND ".join(terms)
 
 
+def fts_query(query: str, *, extra_terms: Sequence[str] | None = None) -> str | None:
+    """Build an FTS5 MATCH expression from tokens of length >= 3.
+
+    Returns None when no such token survives (e.g. a 2-char CJK query like
+    "银狼"), so the caller skips the BM25 route and the bigram lexical route
+    covers the query instead. Trigram cannot match <3-char queries.
+
+    中文特判：FTS5 用的是 trigram 分词器（索引的是 3 字滑窗），而查询侧把
+    整段连续 CJK 当一个引号短语的话，必须"原样连续出现"才命中。长度 >= 4 的
+    CJK 段切成 3 字滑窗、用 OR 连接，让 BM25 按命中滑窗数量给分级召回。
+
+    ``extra_terms``（可选别名扩展）：仅把长度 >= 3 的等价别名拼成 OR 分支；
+    留空时输出与历史版本逐字节一致。
+    """
+    base_sql = _fts_single_expr(query)
+    if not extra_terms:
+        return base_sql
+    branches: list[str] = []
+    seen: set[str] = set()
+    if base_sql:
+        branches.append(base_sql)
+        seen.add(base_sql)
+    for term in extra_terms:
+        t = str(term or "").strip()
+        if len(t) < 3:
+            continue
+        expr = _fts_single_expr(t)
+        if expr and expr not in seen:
+            branches.append(expr)
+            seen.add(expr)
+    if not branches:
+        return None
+    if len(branches) == 1:
+        return branches[0]
+    return " OR ".join(f"({b})" if " " in b else b for b in branches)
+
+
 def hybrid_rank(
     query: str,
     all_chunks: list[Chunk],
@@ -380,6 +408,7 @@ def hybrid_rank(
     path_prefix: str = "",
     *,
     exact_route: list[str] | None = None,
+    alias_terms: Sequence[str] | None = None,
 ) -> list[Chunk]:
     """Three-route RRF fusion: FTS5 BM25 + vector cosine + bigram lexical.
 
@@ -391,7 +420,7 @@ def hybrid_rank(
     routes: list[list[str]] = []
 
     # Route A: FTS5 BM25 (trigram). Skipped when the query has no >=3-char token.
-    fts_sql = fts_query(query)
+    fts_sql = fts_query(query, extra_terms=alias_terms)
     if fts_sql is not None and fts is not None:
         try:
             routes.append([chunk_id for chunk_id, _score in fts.search(fts_sql, rrf_per_route, path_prefix)])
@@ -429,7 +458,7 @@ def hybrid_rank(
 
 
 def semantic_rank(query_vector: Iterable[float], chunks: list[Chunk]) -> list[Chunk]:
-    """Batch cosine similarity. numpy when available, scalar loop fallback."""
+    """Batch cosine similarity (read-only: returns copies, never mutates Chunk.score)."""
     embedded = [chunk for chunk in chunks if chunk.embedding is not None and len(chunk.embedding)]
     if not embedded:
         return []
@@ -441,13 +470,33 @@ def semantic_rank(query_vector: Iterable[float], chunks: list[Chunk]) -> list[Ch
         if denominator.size == 0 or float(np.linalg.norm(vector)) == 0.0:
             return []
         similarities = (matrix @ vector) / (denominator + 1e-9)
-        for chunk, similarity in zip(embedded, similarities.tolist()):
-            chunk.score = float(similarity)
-        return embedded
+        return [replace(chunk, score=float(similarity)) for chunk, similarity in zip(embedded, similarities.tolist())]
     except Exception:
-        for chunk in embedded:
-            chunk.score = cosine(query_vector, chunk.embedding)
-        return embedded
+        return [replace(chunk, score=cosine(query_vector, chunk.embedding)) for chunk in embedded]
+
+
+def _compile_alias_matchers(alias_terms: Sequence[str]) -> list[tuple[str, list[str], list[tuple[str, ...]], re.Pattern | None]]:
+    matchers: list[tuple[str, list[str], list[tuple[str, ...]], re.Pattern | None]] = []
+    seen: set[str] = set()
+    for raw in alias_terms:
+        alias = str(raw or "").strip()
+        if len(alias) < 2:
+            continue
+        low = alias.lower()
+        if low in seen:
+            continue
+        seen.add(low)
+        if alias.isascii() and alias.replace("_", "").isalnum() and len(alias) < 3:
+            try:
+                pat = re.compile(rf"\b{re.escape(alias)}\b", re.IGNORECASE)
+            except re.error:
+                pat = None
+            matchers.append((low, [], [], pat))
+            continue
+        toks = query_tokens(alias)
+        runs = [run for run in _cjk_bigram_runs(alias) if len(run) >= 3]
+        matchers.append((low, toks, runs, None))
+    return matchers
 
 
 def search_single_vault(
@@ -461,6 +510,8 @@ def search_single_vault(
     *,
     exact_terms: list[str] | None = None,
     skip_semantic: bool = False,
+    alias_expansions: Mapping[str, Sequence[str]] | None = None,
+    atlas_hints_out: list[dict[str, Any]] | None = None,
 ) -> list[Chunk]:
     """单库三路混合检索管线主逻辑。"""
     try:
@@ -493,10 +544,28 @@ def search_single_vault(
             ranked = dedupe_by_content_hash(ranked)
         # 空 query 路径：媒体 occurrence 也只留一条，避免同一媒体重复占位。
         ranked = dedupe_by_occurrence(ranked)
+        atlas_cfg = getattr(owner.config, "atlas", None)
+        atlas_enabled = atlas_cfg is None or bool(getattr(atlas_cfg, "enabled", True))
+        atlas_prefixes = tuple(getattr(atlas_cfg, "prefixes", ("_atlas/",))) if atlas_cfg is not None else ("_atlas/",)
+        atlas_max_hints = int(getattr(atlas_cfg, "max_hints", 3)) if atlas_cfg is not None else 3
+        prefix = filters.path_prefix if filters is not None else ""
         if filters is None:
-            return owner._filter_visible_chunks(ranked)[: max(0, top_k)]
+            ranked = owner._filter_visible_chunks(ranked)
+            if atlas_enabled:
+                ranked, hints = partition_atlas_chunks(
+                    ranked, prefixes=atlas_prefixes, path_prefix=prefix, max_hints=atlas_max_hints
+                )
+                if atlas_hints_out is not None and hints:
+                    atlas_hints_out.extend(hints)
+            return ranked[: max(0, top_k)]
         ranked = [chunk for chunk in ranked if filters.matches(chunk)]
         ranked = owner._filter_visible_chunks(ranked)
+        if atlas_enabled:
+            ranked, hints = partition_atlas_chunks(
+                ranked, prefixes=atlas_prefixes, path_prefix=prefix, max_hints=atlas_max_hints
+            )
+            if atlas_hints_out is not None and hints:
+                atlas_hints_out.extend(hints)
         start, end = filters.page_slice(top_k)
         return ranked[start:end]
 
@@ -532,6 +601,30 @@ def search_single_vault(
     gated_cjk_runs = [run for run in _cjk_bigram_runs(query) if len(run) >= 3]
     non_cjk_tokens = [t for t in regular_tokens if not _CJK_RE.fullmatch(t)]
 
+    # 查询期别名扩展：不改写原始 query_tokens / gated_cjk_runs（保持 issue #21 唯一 bigram 数 M 不变）。
+    resolved_aliases: Mapping[str, Sequence[str]] = {}
+    if alias_expansions is not None:
+        resolved_aliases = alias_expansions
+    else:
+        expander = getattr(owner, "expand_query_aliases", None)
+        if callable(expander):
+            try:
+                try:
+                    resolved_aliases = expander(query, visible_chunks=all_chunks) or {}
+                except TypeError:
+                    resolved_aliases = expander(query) or {}
+            except Exception:
+                resolved_aliases = {}
+    alias_terms_flat: list[str] = []
+    seen_alias_cf: set[str] = set()
+    for items in resolved_aliases.values():
+        for item in items or ():
+            s = str(item or "").strip()
+            if len(s) >= 2 and s.casefold() not in seen_alias_cf:
+                seen_alias_cf.add(s.casefold())
+                alias_terms_flat.append(s)
+    alias_matchers = _compile_alias_matchers(alias_terms_flat) if alias_terms_flat else []
+
     lexical: dict[str, float] = {}
     must_candidates: list[tuple[str, int, str, int]] = []
     for chunk in all_chunks:
@@ -549,6 +642,28 @@ def search_single_vault(
                 )
                 if not run_passed:
                     score = 0.0
+        if alias_matchers:
+            alias_best = 0.0
+            for a_low, a_toks, a_runs, a_pat in alias_matchers:
+                if a_pat is not None:
+                    hits = len(a_pat.findall(chunk.content))
+                    if hits:
+                        alias_best = max(alias_best, hits * 5.0)
+                    continue
+                a_exact = 1 if a_low in haystack else 0
+                a_hits = sum(haystack.count(tok) for tok in a_toks)
+                a_score = float(a_hits + a_exact * 8)
+                if a_runs and not a_exact:
+                    a_passed = any(
+                        sum(1 for bg in run if bg in haystack) >= math.ceil(len(run) / 2)
+                        for run in a_runs
+                    )
+                    if not a_passed:
+                        a_score = 0.0
+                if a_score > alias_best:
+                    alias_best = a_score
+            if alias_best > 0.0:
+                score = max(score, alias_best * 0.9)
         lexical[chunk.id] = score
         if clean_terms and all(term in haystack for term in clean_terms):
             hits = sum(haystack.count(term) for term in clean_terms)
@@ -597,6 +712,7 @@ def search_single_vault(
             owner.config.rrf_per_route,
             path_prefix=prefix,
             exact_route=exact_route,
+            alias_terms=alias_terms_flat or None,
         )
     else:
         ranked = []
@@ -644,6 +760,21 @@ def search_single_vault(
     # `test_empty_query_filters_recheck_visibility` 钉住「set_visibility 之后同一次
     # 检索内必须返回空」。所以本卡只做**调用内**的按 source 记忆化。
     ranked = owner._filter_visible_chunks(ranked)
+    # Stage 4B: separate _atlas/ clue pages BEFORE reranking and pagination so they
+    # never crowd out primary chunks, consume rerank_cap, or get promoted by negative logits.
+    atlas_cfg = getattr(owner.config, "atlas", None)
+    if atlas_cfg is None or bool(getattr(atlas_cfg, "enabled", True)):
+        atlas_prefixes = tuple(getattr(atlas_cfg, "prefixes", ("_atlas/",))) if atlas_cfg is not None else ("_atlas/",)
+        atlas_max_hints = int(getattr(atlas_cfg, "max_hints", 3)) if atlas_cfg is not None else 3
+        prefix = filters.path_prefix if filters is not None else ""
+        ranked, split_hints = partition_atlas_chunks(
+            ranked,
+            prefixes=atlas_prefixes,
+            path_prefix=prefix,
+            max_hints=atlas_max_hints,
+        )
+        if atlas_hints_out is not None and split_hints:
+            atlas_hints_out.extend(split_hints)
     if use_rerank and owner.reranker_provider and ranked:
         doc_texts, skip_indices, annotations = resolve_rerank_inputs(
             ranked[: owner.config.rerank_cap],
@@ -684,6 +815,8 @@ class SearchEngine:
         *,
         exact_terms: list[str] | None = None,
         skip_semantic: bool = False,
+        alias_expansions: Mapping[str, Sequence[str]] | None = None,
+        atlas_hints_out: list[dict[str, Any]] | None = None,
     ) -> list[Chunk]:
         return search_single_vault(
             self.owner,
@@ -695,6 +828,8 @@ class SearchEngine:
             dedupe=dedupe,
             exact_terms=exact_terms,
             skip_semantic=skip_semantic,
+            alias_expansions=alias_expansions,
+            atlas_hints_out=atlas_hints_out,
         )
 
     @classmethod
@@ -710,6 +845,8 @@ class SearchEngine:
         *,
         exact_terms: list[str] | None = None,
         skip_semantic: bool = False,
+        alias_expansions: Mapping[str, Sequence[str]] | None = None,
+        atlas_hints_out: list[dict[str, Any]] | None = None,
     ) -> list[Chunk]:
         return search_single_vault(
             owner,
@@ -721,4 +858,6 @@ class SearchEngine:
             dedupe=dedupe,
             exact_terms=exact_terms,
             skip_semantic=skip_semantic,
+            alias_expansions=alias_expansions,
+            atlas_hints_out=atlas_hints_out,
         )

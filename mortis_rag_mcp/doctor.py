@@ -616,6 +616,59 @@ def check_doc_store(cfg: object | None) -> dict:
         return _section(True, f"文档库检查跳过：{_sanitize_free_text(exc)}")
 
 
+def check_sync(cfg: object | None) -> dict:
+    """只读检查 WebDAV 跨设备同步配置（绝不联网、绝不回显凭据）。"""
+    try:
+        if cfg is None:
+            return _section(True, "跳过：配置未加载")
+        sync = getattr(cfg, "sync", None)
+        if sync is None or not bool(getattr(sync, "enabled", False)):
+            return _section(True, "未启用（[sync] enabled=false）")
+        warnings: list[str] = []
+        errors: list[str] = []
+        cache = getattr(cfg, "cache", None)
+        placement = str(getattr(cache, "placement", "home") or "home").lower()
+        if placement == "vault":
+            errors.append("cache.placement=vault 与 WebDAV 同步冲突（双写与监听自激），请改为 home")
+        url = str(getattr(sync, "webdav_url", "") or "").strip()
+        if url.lower().startswith("http://") and not bool(getattr(sync, "allow_insecure_http", False)):
+            errors.append("sync.webdav_url 使用明文 http:// 且未开启 allow_insecure_http")
+        if bool(getattr(sync, "password_plaintext_warning", False)):
+            warnings.append("⚠️ 检测到 [sync] password 为明文，建议改用 ${ENV} 或 password_file")
+        # 只读扫描已绑定库的本地 sync_state.json，检测 config_drift（零网络 IO）。
+        try:
+            from .doc_store import vault_cache_key
+            from .registry import VaultRegistry
+
+            ns = str(getattr(cache, "namespace", "default") or "default")
+            cache_dir = Path(str(getattr(cache, "dir", "") or "")).expanduser()
+            drift_vaults: list[str] = []
+            for entry in VaultRegistry().load():
+                if not getattr(entry, "remote_id", ""):
+                    continue
+                if placement == "vault":
+                    root = Path(entry.path) / str(getattr(cache, "subdir", ".mcp_cache") or ".mcp_cache")
+                else:
+                    root = cache_dir
+                key = vault_cache_key(cfg, entry.path)  # type: ignore[arg-type]
+                st_file = root / ns / "sync" / f"vault_{key}.sync.json"
+                if st_file.is_file():
+                    data = json.loads(st_file.read_text(encoding="utf-8"))
+                    if isinstance(data, dict) and data.get("config_drift"):
+                        drift_vaults.append(_sanitize_free_text(entry.name))
+            if drift_vaults:
+                warnings.append(f"⚠️ 存在配置漂移（config_drift）：{', '.join(drift_vaults)}")
+        except Exception:
+            pass
+        role = _sanitize_inline(str(getattr(sync, "role", "consumer")))
+        parts = [f"role={role}"]
+        parts.extend(errors)
+        parts.extend(warnings)
+        return _section(not errors, "；".join(parts))
+    except Exception as exc:
+        return _section(True, f"同步检查跳过：{_sanitize_free_text(exc)}")
+
+
 def _configure_probe_paid(provider: object, cfg: object, *, kind: str, fingerprint: str) -> bool:
     """为 doctor 显式探活装配「仅本次探测」的付费授权（§20.7B）。
 
@@ -816,6 +869,7 @@ def render_md(data: dict) -> str:
         "config": "配置", "registry": "注册表", "cache": "缓存目录",
         "doc_store": "文档库（解析存储）",
         "ingest": "文档摄取",
+        "sync": "WebDAV 跨设备同步",
         "embedding_api": "embedding API", "reranker_api": "reranker API", "tests": "单元测试（开发观测）",
     }
     for key, label in labels.items():
@@ -871,6 +925,7 @@ def run(full: bool = True, app_config: str | None = None, quiet: bool = False) -
         sections["cache"] = check_cache_dir(cfg)
         sections["doc_store"] = check_doc_store(cfg)
         sections["ingest"] = check_ingest(cfg)
+        sections["sync"] = check_sync(cfg)
         if full and cfg is not None:
             sections["embedding_api"] = probe_embedding(cfg)
             sections["reranker_api"] = probe_reranker(cfg)
