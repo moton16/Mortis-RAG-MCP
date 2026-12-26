@@ -486,3 +486,75 @@ def test_auth_error_redacts_password_and_header():
         assert "Authorization:" not in str(exc_info.value)
     finally:
         srv.shutdown()
+
+
+def test_has_missing_parent_distinguishes_404_from_existing_or_errors():
+    state = {
+        "auth": None,
+        "dirs": {"/dav", "/dav/sync-root", "/dav/sync-root/existing"},
+        "files": {},
+        "requests": [],
+    }
+    srv, url = _start_mock_server(_make_stateful_handler(state))
+    try:
+        missing_base = WebDavClient(
+            url + "/dav", base_dir="/no-such-base", allow_insecure_http=True, max_retries=0
+        )
+        assert missing_base.has_missing_parent("kb/head.json") is True
+
+        existing_base = WebDavClient(
+            url + "/dav", base_dir="/sync-root", allow_insecure_http=True, max_retries=0
+        )
+        assert existing_base.has_missing_parent("missing-kb/head.json") is True
+        assert existing_base.has_missing_parent("existing/head.json") is False
+    finally:
+        srv.shutdown()
+
+    class BlockerHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_PROPFIND(self):
+            p = unquote(urlsplit(self.path).path, encoding="utf-8").rstrip("/")
+            rtype = "<D:collection/>" if p == "/dav/sync-root" else ""
+            body = (
+                '<?xml version="1.0" encoding="utf-8"?>'
+                '<D:multistatus xmlns:D="DAV:">'
+                f"<D:response><D:href>{quote(p)}</D:href>"
+                f"<D:propstat><D:prop><D:resourcetype>{rtype}</D:resourcetype></D:prop>"
+                "<D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+                "</D:response></D:multistatus>"
+            ).encode("utf-8")
+            self.send_response(207)
+            self.send_header("Content-Type", "application/xml; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    srv2, url2 = _start_mock_server(BlockerHandler)
+    try:
+        client = WebDavClient(
+            url2 + "/dav", base_dir="/sync-root", allow_insecure_http=True, max_retries=0
+        )
+        assert client.has_missing_parent("blocker/head.json") is False
+    finally:
+        srv2.shutdown()
+
+
+def test_has_missing_parent_returns_false_on_non_404_error():
+    class ErrorHandler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def do_PROPFIND(self):
+            self.send_response(500)
+            self.end_headers()
+
+    srv, url = _start_mock_server(ErrorHandler)
+    try:
+        client = WebDavClient(
+            url + "/dav", base_dir="/sync-root", allow_insecure_http=True, max_retries=0
+        )
+        assert client.has_missing_parent("kb/head.json") is False
+    finally:
+        srv.shutdown()
