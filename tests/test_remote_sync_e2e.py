@@ -793,3 +793,136 @@ def test_pull_zero_base_bytes_without_local_cache_downloads_base(tmp_path):
         con.close_document_store()
     finally:
         srv.shutdown()
+
+
+def test_missing_parent_409_treated_as_absent_while_real_409_raises(tmp_path):
+    """Simulate Jianguoyun: GET under a missing base_dir returns HTTP 409 while
+    PROPFIND on the missing base_dir itself returns 404. Genuine 409 when all
+    parent collections exist must still raise WebDavError(status=409)."""
+    state = {
+        "dirs": {"/dav"},
+        "files": {},
+        "force_409_paths": set(),
+    }
+
+    def _multistatus_xml(href: str, is_dir: bool) -> bytes:
+        rtype = "<D:collection/>" if is_dir else ""
+        return (
+            '<?xml version="1.0" encoding="utf-8"?>'
+            '<D:multistatus xmlns:D="DAV:">'
+            f"<D:response><D:href>{quote(href)}</D:href>"
+            "<D:propstat><D:prop>"
+            f"<D:resourcetype>{rtype}</D:resourcetype>"
+            "</D:prop><D:status>HTTP/1.1 200 OK</D:status></D:propstat>"
+            "</D:response></D:multistatus>"
+        ).encode("utf-8")
+
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            return
+
+        def _path(self) -> str:
+            return unquote(urlsplit(self.path).path, encoding="utf-8")
+
+        def do_PROPFIND(self):
+            p = self._path().rstrip("/")
+            if p in state["dirs"]:
+                body = _multistatus_xml(p + "/", True)
+                self.send_response(207)
+                self.send_header("Content-Type", "application/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            if p in state["files"]:
+                body = _multistatus_xml(p, False)
+                self.send_response(207)
+                self.send_header("Content-Type", "application/xml; charset=utf-8")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_MKCOL(self):
+            p = self._path().rstrip("/")
+            parent = p.rsplit("/", 1)[0]
+            if parent and parent not in state["dirs"]:
+                self.send_response(409)
+                self.end_headers()
+                return
+            if p in state["dirs"]:
+                self.send_response(405)
+                self.end_headers()
+                return
+            state["dirs"].add(p)
+            self.send_response(201)
+            self.end_headers()
+
+        def do_GET(self):
+            p = self._path()
+            if p in state["force_409_paths"]:
+                self.send_response(409)
+                self.end_headers()
+                return
+            if p in state["files"]:
+                body, etag = state["files"][p]
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("ETag", etag)
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            parent = p.rsplit("/", 1)[0]
+            if parent not in state["dirs"]:
+                self.send_response(409)
+                self.end_headers()
+                return
+            self.send_response(404)
+            self.end_headers()
+
+        def do_PUT(self):
+            length = int(self.headers.get("Content-Length", "0"))
+            body = self.rfile.read(length) if length else b""
+            p = self._path()
+            etag = f'"{hashlib.sha256(body).hexdigest()[:12]}"'
+            state["files"][p] = (body, etag)
+            self.send_response(201)
+            self.send_header("ETag", etag)
+            self.end_headers()
+
+    srv = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    t = threading.Thread(target=srv.serve_forever, daemon=True)
+    t.start()
+    dav_url = f"http://{srv.server_address[0]}:{srv.server_address[1]}/dav/"
+    try:
+        v_pub = tmp_path / "pub"
+        v_pub.mkdir()
+        (v_pub / "a.md").write_text("# Hello\nJianguoyun 409 check.\n", encoding="utf-8")
+        pub = MarkdownIndexer(
+            v_pub,
+            _make_cfg(tmp_path / "c_pub", role="publisher", webdav_url=dav_url, endpoint="http://127.0.0.1:8000/e"),
+        )
+        _attach_fake_embed(pub, _FakeEmbedProvider(4))
+        pub.sync()
+
+        # 1. base_dir (/sync-root) does not exist -> GET returns 409, PROPFIND confirms 404.
+        st = remote_sync.status(pub, remote_id="jgy-kb", check_remote=True)
+        assert st["remote_present"] is False
+
+        # 2. Initial push succeeds and creates remote directories automatically.
+        res = remote_sync.push(pub, remote_id="jgy-kb")
+        assert res["pushed"] is True
+        assert res["mode"] == "base"
+
+        # 3. Genuine 409 when all parent collections exist must still raise.
+        state["dirs"].add("/dav/sync-root/conflict-kb")
+        state["force_409_paths"].add("/dav/sync-root/conflict-kb/head.json")
+        with pytest.raises(WebDavError) as exc_info:
+            remote_sync.status(pub, remote_id="conflict-kb", check_remote=True)
+        assert exc_info.value.status == 409
+
+        pub.close_document_store()
+    finally:
+        srv.shutdown()

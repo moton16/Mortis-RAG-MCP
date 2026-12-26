@@ -697,6 +697,33 @@ class WebDavClient:
             status = result[0] if isinstance(result, tuple) else 0
             return 200 <= status < 300
 
+    def has_missing_parent(self, rel_path: str) -> bool:
+        """Return ``True`` only when an ancestor collection of ``rel_path`` returns 404.
+
+        Used to disambiguate servers (e.g. Jianguoyun) that respond with HTTP 409
+        Conflict instead of 404 when ``GET`` targets a path under a missing
+        ``base_dir`` or intermediate directory. Any non-404 error or non-collection
+        segment returns ``False`` so genuine conflicts and failures still surface.
+        """
+        segs = _split_clean_path(rel_path, allow_empty=False)
+        full_parent = [*self._base_dir_segs, *segs[:-1]]
+        for depth_idx in range(1, len(full_parent) + 1):
+            prefix = full_parent[:depth_idx]
+            try:
+                entries = self._propfind(
+                    prefix,
+                    depth="0",
+                    max_bytes=1 * 1024 * 1024,
+                    base_override=self._base_path_segs,
+                )
+            except WebDavNotFound:
+                return True
+            except WebDavError:
+                return False
+            if not any(e.is_collection for e in entries):
+                return False
+        return False
+
     def mkcol_all(self, rel_dir: str = "") -> None:
         """Create ``base_dir`` (if configured) and ``rel_dir`` step by step.
 

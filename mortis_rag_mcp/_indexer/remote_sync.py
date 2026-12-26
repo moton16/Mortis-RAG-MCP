@@ -364,10 +364,19 @@ def _file_sha256_if_exists(path: Path) -> str | None:
 
 
 def _fetch_head(client: WebDavClient, remote_id: str) -> tuple[HeadManifest | None, str | None]:
+    rel_path = f"{remote_id}/head.json"
     try:
-        resp = client.get_bytes(f"{remote_id}/head.json", max_bytes=MAX_HEAD_BYTES)
+        resp = client.get_bytes(rel_path, max_bytes=MAX_HEAD_BYTES)
     except WebDavNotFound:
         return None, None
+    except WebDavError as exc:
+        # Some WebDAV servers (e.g. Jianguoyun) return HTTP 409 Conflict instead of
+        # 404 when base_dir or an intermediate directory does not exist yet. Only
+        # treat 409 as absent after confirming an ancestor collection returns 404.
+        check_missing = getattr(client, "has_missing_parent", None)
+        if exc.status == 409 and callable(check_missing) and check_missing(rel_path):
+            return None, None
+        raise
     manifest = HeadManifest.from_json_bytes(resp.data, expected_remote_id=remote_id)
     return manifest, resp.etag
 
